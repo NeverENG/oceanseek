@@ -187,24 +187,14 @@ impl Change<'_> {
         attr: &Attributes,
         native_append: bool,
     ) -> Result<()> {
-        let verify = match self {
-            Change::Metadata => false,
-            Change::Replace(data) => {
-                // A full overwrite (including truncate-to-zero) never reads
-                // the old LOB. Update metadata in the same statement.
-                let sql = format!(
-                    "UPDATE {table} SET content=?,mode=?,size=?,mtime_ns=?,ctime_ns=? WHERE id=?"
-                );
-                tx.exec_drop(
-                    sql,
-                    (data, attr.mode, attr.size, attr.mtime_ns, attr.ctime_ns, id),
-                )
-                .await?;
-                return Ok(());
-            }
+        use mysql_async::Value;
+
+        // Updating attributes separately after a splice can log the new LOB
+        // a second time. Only LOB_WRITEAPPEND requires a separate assignment.
+        let (content, mut params): (&str, Vec<Value>) = match self {
+            Change::Metadata => ("", vec![]),
+            Change::Replace(data) => ("content=?,", vec![data.into()]),
             Change::Append { gap, data } if native_append => {
-                // OceanSeek requires LOB_WRITEAPPEND to be the sole assignment.
-                // Generate padding on the server, without fetching the prefix.
                 if gap != 0 {
                     let sql = format!(
                         "UPDATE {table} SET content=LOB_WRITEAPPEND(content,?,REPEAT(X'00',?)) WHERE id=?"
@@ -217,54 +207,51 @@ impl Change<'_> {
                     );
                     tx.exec_drop(sql, (data.len(), data, id)).await?;
                 }
-                false
+                ("", vec![])
             }
-            Change::Append { gap, data } => {
-                let sql = format!(
-                    "UPDATE {table} SET content=CONCAT(content,REPEAT(X'00',?),?) WHERE id=?"
-                );
-                tx.exec_drop(sql, (gap, data, id)).await?;
-                true
-            }
-            Change::Shrink => {
-                let sql = format!("UPDATE {table} SET content=SUBSTR(content,1,?) WHERE id=?");
-                tx.exec_drop(sql, (attr.size, id)).await?;
-                true
-            }
-            Change::Splice { offset, data } => {
-                let sql = format!(
-                    "UPDATE {table} SET content=CONCAT(
-                        SUBSTR(content,1,?),?,SUBSTR(content,?)) WHERE id=?"
-                );
-                tx.exec_drop(sql, (offset, data, offset + data.len() as u64 + 1, id))
-                    .await?;
-                true
-            }
+            Change::Append { gap, data } => (
+                "content=CONCAT(content,REPEAT(X'00',?),?),",
+                vec![gap.into(), data.into()],
+            ),
+            Change::Shrink => ("content=SUBSTR(content,1,?),", vec![attr.size.into()]),
+            Change::Splice { offset, data } => (
+                "content=CONCAT(SUBSTR(content,1,?),?,SUBSTR(content,?)),",
+                vec![
+                    offset.into(),
+                    data.into(),
+                    (offset + data.len() as u64 + 1).into(),
+                ],
+            ),
         };
-        // CONCAT may return NULL with a warning if max_allowed_packet is
-        // exceeded. Check inside the transaction before publishing size.
-        let guard = if verify {
-            " AND OCTET_LENGTH(content)=?"
-        } else {
-            ""
-        };
-        let mut params = vec![
-            mysql_async::Value::from(attr.mode),
+        params.extend([
+            Value::from(attr.mode),
             attr.size.into(),
             attr.mtime_ns.into(),
             attr.ctime_ns.into(),
             id.into(),
-        ];
-        if verify {
-            params.push(attr.size.into());
-        }
+        ]);
         tx.exec_drop(
-            format!("UPDATE {table} SET mode=?,size=?,mtime_ns=?,ctime_ns=? WHERE id=?{guard}"),
+            format!("UPDATE {table} SET {content}mode=?,size=?,mtime_ns=?,ctime_ns=? WHERE id=?"),
             params,
         )
         .await?;
         if tx.affected_rows() != 1 {
             return Err(Failure(Errno::EIO));
+        }
+        // SQL expressions can return NULL or a short result with a warning.
+        // Verify before commit without sending the file body to the client.
+        if matches!(self, Change::Shrink | Change::Splice { .. })
+            || matches!(self, Change::Append { .. }) && !native_append
+        {
+            let length: Option<Option<u64>> = tx
+                .exec_first(
+                    format!("SELECT OCTET_LENGTH(content) FROM {table} WHERE id=?"),
+                    (id,),
+                )
+                .await?;
+            if length != Some(Some(attr.size)) {
+                return Err(Failure(Errno::EIO));
+            }
         }
         Ok(())
     }

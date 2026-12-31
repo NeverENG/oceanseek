@@ -347,7 +347,7 @@ fn writable_mount() -> Result<()> {
 #[test]
 #[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
 fn fork_while_mounted() -> Result<()> {
-    use std::io::Write;
+    use std::{io::Write, os::unix::fs::FileExt};
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
     let trial = temp.path().join("trial");
@@ -359,17 +359,40 @@ fn fork_while_mounted() -> Result<()> {
     let child_path = trial.to_str().unwrap();
     run(&["import", parent_path, &name])?;
     run(&["mount", &name, parent_path])?;
-    let _parent = Cleanup(parent_path);
+    let parent_mount = Cleanup(parent_path);
     let log = base.join("log");
-    fs::write(&log, b"initial")?;
+    let mut snapshot: Vec<u8> = (0..=255).cycle().take(512 * 1024 + 7).collect();
+    fs::write(&log, &snapshot)?;
     let mut handle = fs::OpenOptions::new().append(true).open(&log)?;
     handle.write_all(b"-before")?;
+    snapshot.extend_from_slice(b"-before");
     run(&["fork", &name, &child])?;
     handle.write_all(b"-after")?;
+    drop(handle);
+
+    run(&["mount", &child, child_path])?;
+    let child_mount = Cleanup(child_path);
+    let copy = trial.join("log");
+    ensure!(fs::read(&copy)? == snapshot, "incorrect fork boundary");
+    let writer = fs::OpenOptions::new().write(true).open(&copy)?;
+    let offset = 256 * 1024 - 2;
+    let patch = [0xff, 0, 0x80, 1];
+    writer.write_all_at(&patch, offset as u64)?;
+    writer.set_len(snapshot.len() as u64 - 3)?;
+    drop(writer);
+
+    // Reopen both volumes without any pages from the original mounts.
+    drop(child_mount);
+    drop(parent_mount);
+    run(&["mount", &name, parent_path])?;
+    let _parent = Cleanup(parent_path);
     run(&["mount", &child, child_path])?;
     let _child = Cleanup(child_path);
-    assert_eq!(fs::read(trial.join("log"))?, b"initial-before");
-    fs::write(trial.join("log"), b"child")?;
-    assert_eq!(fs::read(log)?, b"initial-before-after");
+    let mut parent_bytes = snapshot.clone();
+    parent_bytes.extend_from_slice(b"-after");
+    ensure!(fs::read(log)? == parent_bytes, "child changed parent bytes");
+    snapshot[offset..offset + patch.len()].copy_from_slice(&patch);
+    snapshot.truncate(snapshot.len() - 3);
+    ensure!(fs::read(copy)? == snapshot, "child edits did not persist");
     Ok(())
 }

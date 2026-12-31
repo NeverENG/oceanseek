@@ -142,10 +142,16 @@ cargo test --locked --test oceanseek fork_while_mounted -- --ignored
 
 The writable test compares binary edits with a byte-vector model, checks
 concurrent appends and open-file replacement, and verifies persistence on
-remount. The mounted fork test keeps a file open across the snapshot and
-checks changes on both sides.
+remount. The mounted fork test appends through an open parent handle across
+the snapshot, overwrites bytes across a 256 KiB boundary in the child,
+shrinks it and compares both files after remounting. Run the native suite
+against a dedicated OceanSeek tenant with Linux FUSE available.
+
+```sh
+cargo test --locked --test oceanseek -- --ignored --test-threads=1
+```
 
 ## Remaining work
 
-Coordinate safe workspace drop and orphan recovery. Validate native LOB
-append, fork readiness, write amplification and the full #15 suite on OceanSeek.
+Coordinate safe workspace drop and orphan recovery. Measure physical
+storage amplification after compaction and run the full #15 acceptance suite.
