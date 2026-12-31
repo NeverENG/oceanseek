@@ -1,42 +1,16 @@
-//! Every mutation has one commit point. The kernel runs in write-through
-//! mode, so an acknowledged write is already visible to FORK DATABASE.
-use super::OceanFs;
+//! Plan edits from locked attributes without reading the old file body.
+use super::{Failure, Result, VolumeSession, nanos};
 use crate::{directory::Attributes, read::Node};
-use fuser::{Errno, TimeOrNow};
-use mysql_async::{Transaction, TxOpts, prelude::Queryable};
-use std::{
-    sync::atomic::Ordering,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use mysql_async::{Transaction, prelude::Queryable};
+use nix::errno::Errno;
+use std::time::SystemTime;
 
-#[derive(Debug)]
-pub(super) struct Failure(pub Errno);
-pub(super) type Result<T> = std::result::Result<T, Failure>;
-
-impl From<mysql_async::Error> for Failure {
-    fn from(error: mysql_async::Error) -> Self {
-        let code = match error {
-            mysql_async::Error::Server(e) => match e.code {
-                1062 => Errno::EEXIST,
-                1114 => Errno::ENOSPC,
-                1153 | 1406 => Errno::EFBIG,
-                _ => Errno::EIO,
-            },
-            _ => Errno::EIO,
-        };
-        Self(code)
-    }
+pub(crate) enum Mtime {
+    Now,
+    SpecificTime(SystemTime),
 }
 
-pub(super) fn nanos(time: SystemTime) -> Result<i64> {
-    let ns = match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i128,
-        Err(e) => -(e.duration().as_nanos() as i128),
-    };
-    ns.try_into().map_err(|_| Failure(Errno::EINVAL))
-}
-
-pub(super) enum Edit<'a> {
+pub(crate) enum Edit<'a> {
     Write {
         offset: u64,
         data: &'a [u8],
@@ -44,7 +18,7 @@ pub(super) enum Edit<'a> {
     Set {
         size: Option<u64>,
         mode: Option<u32>,
-        mtime: Option<TimeOrNow>,
+        mtime: Option<Mtime>,
     },
 }
 
@@ -71,8 +45,8 @@ impl<'a> Edit<'a> {
                     attr.mode = (attr.mode & 0o170000) | (mode as u16 & 0o7777);
                 }
                 attr.mtime_ns = match mtime {
-                    Some(TimeOrNow::SpecificTime(t)) => nanos(t)?,
-                    Some(TimeOrNow::Now) => now,
+                    Some(Mtime::SpecificTime(t)) => nanos(t)?,
+                    Some(Mtime::Now) => now,
                     None if size.is_some() => now,
                     None => attr.mtime_ns,
                 };
@@ -123,34 +97,8 @@ impl<'a> Edit<'a> {
     }
 }
 
-impl OceanFs {
-    pub(super) fn transaction<T>(
-        &self,
-        run: impl AsyncFnOnce(&mut Transaction<'static>) -> Result<T>,
-    ) -> std::result::Result<T, Errno> {
-        if self.read_only {
-            return Err(Errno::EROFS);
-        }
-        let result: Result<T> = self.runtime.block_on(async {
-            let mut tx = self.pool.start_transaction(TxOpts::default()).await?;
-            match run(&mut tx).await {
-                Ok(value) => {
-                    tx.commit().await?;
-                    Ok(value)
-                }
-                Err(error) => {
-                    tx.rollback().await?;
-                    Err(error)
-                }
-            }
-        });
-        // A lost commit response is ambiguous. Discard speculative metadata
-        // even on error and never replay an append.
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        result.map_err(|error| error.0)
-    }
-
-    pub(super) fn edit(&self, id: u64, edit: Edit<'_>) -> std::result::Result<Node, Errno> {
+impl VolumeSession {
+    pub(crate) fn edit(&self, id: u64, edit: Edit<'_>) -> Result<Node> {
         let table = format!("{}.files", self.volume.database());
         self.transaction(async |tx| {
             let row: Option<(u16, u64, i64, i64)> = tx

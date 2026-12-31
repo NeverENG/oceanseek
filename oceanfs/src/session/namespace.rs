@@ -1,15 +1,12 @@
 //! Namespace operations update names, objects and parent timestamps together.
 //! One writable session allocates inode numbers monotonically within a volume.
-use super::{
-    OceanFs,
-    write::{Failure, Result, nanos},
-};
+use super::{Failure, Result, VolumeSession, nanos};
 use crate::{
     directory::{Attributes, DIRECTORY, REGULAR, SYMLINK},
     read::Node,
 };
-use fuser::Errno;
 use mysql_async::{Transaction, prelude::Queryable};
+use nix::errno::Errno;
 use std::{collections::HashMap, sync::atomic::Ordering, time::SystemTime};
 
 #[derive(Default)]
@@ -85,19 +82,19 @@ async fn detach(
     Ok(id)
 }
 
-impl OceanFs {
-    pub(super) fn opened(&self, id: u64) {
+impl VolumeSession {
+    pub(crate) fn opened(&self, id: u64) {
         if !self.read_only {
             self.refs.lock().unwrap().entry(id).or_default().count += 1;
         }
     }
 
-    pub(super) fn closed(&self, id: u64) -> std::result::Result<(), Errno> {
+    pub(crate) fn closed(&self, id: u64) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
         let mut refs = self.refs.lock().unwrap();
-        let state = refs.get_mut(&id).ok_or(Errno::EBADF)?;
+        let state = refs.get_mut(&id).ok_or(Failure(Errno::EBADF))?;
         state.count -= 1;
         if state.count != 0 {
             return Ok(());
@@ -116,12 +113,7 @@ impl OceanFs {
         Ok(())
     }
 
-    pub(super) fn insert(
-        &self,
-        key: Name<'_>,
-        mode: u16,
-        link: Option<&[u8]>,
-    ) -> std::result::Result<Node, Errno> {
+    pub(crate) fn insert(&self, key: Name<'_>, mode: u16, link: Option<&[u8]>) -> Result<Node> {
         let db = self.volume.database();
         let id = self.next_inode.fetch_add(1, Ordering::Relaxed);
         let (parent, name) = key;
@@ -129,7 +121,7 @@ impl OceanFs {
             0o040000 => (DIRECTORY, None),
             0o100000 => (REGULAR, Some(&[][..])),
             0o120000 => (SYMLINK, link),
-            _ => return Err(Errno::ENOTSUP),
+            _ => return Err(Failure(Errno::ENOTSUP)),
         };
         self.transaction(async |tx| {
             let now = nanos(SystemTime::now())?;
@@ -159,11 +151,7 @@ impl OceanFs {
 
     /// Also handles replacement. Hold the reference lock through commit so a
     /// concurrent RELEASE cannot miss the transition to an unlinked object.
-    pub(super) fn change_name(
-        &self,
-        key: Name<'_>,
-        change: Change<'_>,
-    ) -> std::result::Result<(), Errno> {
+    pub(crate) fn change_name(&self, key: Name<'_>, change: Change<'_>) -> Result<()> {
         let db = self.volume.database();
         let mut refs = self.refs.lock().unwrap();
         let removed = self.transaction(async |tx| change.apply(tx, &db, key, &refs).await)?;
@@ -174,7 +162,7 @@ impl OceanFs {
     }
 }
 
-pub(super) enum Change<'a> {
+pub(crate) enum Change<'a> {
     Remove { directory: bool },
     Move { target: Name<'a>, exclusive: bool },
 }

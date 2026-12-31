@@ -9,3 +9,8 @@ pub mod volume;
 mod workspace;
 
 pub use workspace::{Source, create};
+
+#[cfg(target_os = "linux")]
+mod session;
+#[cfg(target_os = "linux")]
+pub use session::VolumeSession;

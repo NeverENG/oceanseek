@@ -5,6 +5,7 @@ use fuser::{Config, MountOption, Session};
 use mysql_async::{OptsBuilder, Pool, PoolConstraints};
 use nix::{errno::Errno, mount::umount, unistd::setsid};
 use oceanfs::{
+    VolumeSession,
     catalog::{self, Workspace},
     fuse::OceanFs,
     volume::Volume,
@@ -165,8 +166,8 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
-    let session =
-        Session::new(OceanFs::new(volume, pool, read_only).await?, &path, &config)?.spawn()?;
+    let storage = VolumeSession::new(volume, pool, read_only).await?;
+    let session = Session::new(OceanFs::new(storage), &path, &config)?.spawn()?;
     // Keep Tokio's I/O driver running while the kernel calls back for getattr.
     tokio::task::spawn_blocking(move || -> Result<()> {
         ensure!(path.metadata()?.is_dir(), "mounted root is not a directory");

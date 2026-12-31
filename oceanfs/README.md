@@ -11,8 +11,10 @@ workspace name  →  oceanfs_catalog.volumes  →  volume database
 ```
 
 The catalog stays outside the fork. Each volume uses a generated SQL identifier.
-The storage API takes a mysql_async connection so the caller can scope connection
-use to one operation. A directory cursor keeps up to 512 rows between replies
+The mount worker resolves the workspace once. Its Linux adapter handles FUSE
+requests and caching. A `VolumeSession` holds the physical volume, owns the
+connection pool and commits file and directory changes. File operations do
+not query the catalog. A directory cursor keeps up to 512 rows between replies
 without retaining a connection. Only the PLUS projection joins file attributes.
 
 ## Try the draft

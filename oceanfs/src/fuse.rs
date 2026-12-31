@@ -1,11 +1,9 @@
 //! Linux adapter. File data stays in the kernel page cache. Changes commit
 //! synchronously and invalidate speculative metadata before replying.
-mod namespace;
-mod write;
+use crate::session::{self, Change, Edit, Mtime, VolumeSession};
 use crate::{
     directory::{Attributes, DIRECTORY, Directory, REGULAR, SYMLINK},
     read::{Node, Siblings},
-    volume::Volume,
 };
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -13,8 +11,6 @@ use fuser::{
     ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
     ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
-use mysql_async::{Conn, Pool, prelude::Queryable};
-use namespace::{Change, References};
 use nix::unistd::{getegid, geteuid};
 use std::{
     collections::HashMap,
@@ -27,8 +23,11 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::runtime::Handle;
-use write::Edit;
+impl From<session::Failure> for Errno {
+    fn from(error: session::Failure) -> Self {
+        Self::from_i32(error.0 as i32)
+    }
+}
 
 const TTL: Duration = Duration::from_secs(60);
 const GENERATION: Generation = Generation(0);
@@ -136,14 +135,7 @@ struct LookupWindow {
 }
 
 pub struct OceanFs {
-    epoch: AtomicU64,
-    next_inode: AtomicU64,
-    refs: Mutex<HashMap<u64, References>>,
-    read_only: bool,
-    native_append: bool,
-    volume: Volume,
-    pool: Pool,
-    runtime: Handle,
+    session: VolumeSession,
     owner: Owner,
     lookups: Mutex<LookupWindow>,
     next_handle: AtomicU64,
@@ -151,35 +143,9 @@ pub struct OceanFs {
 }
 
 impl OceanFs {
-    pub async fn new(volume: Volume, pool: Pool, read_only: bool) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let (next_inode, native_append) = if read_only {
-            (0, false)
-        } else {
-            let mut db = pool.get_conn().await?;
-            let (last, version): (u64, String) = db
-                .query_first(format!(
-                    "SELECT MAX(id), VERSION() FROM {}.files",
-                    volume.database()
-                ))
-                .await?
-                .context("volume has no root")?;
-            // MariaDB is used for local FUSE tests. Never retry an ambiguous
-            // OceanSeek append through a different write path.
-            (
-                last.checked_add(1).context("inode space exhausted")?,
-                !version.contains("MariaDB"),
-            )
-        };
-        Ok(Self {
-            read_only,
-            native_append,
-            next_inode: AtomicU64::new(next_inode),
-            refs: Mutex::default(),
-            epoch: AtomicU64::new(0),
-            volume,
-            pool,
-            runtime: Handle::current(),
+    pub fn new(session: VolumeSession) -> Self {
+        Self {
+            session,
             owner: Owner {
                 uid: geteuid().as_raw(),
                 gid: getegid().as_raw(),
@@ -187,26 +153,11 @@ impl OceanFs {
             lookups: Mutex::default(),
             next_handle: AtomicU64::new(1),
             dirs: Mutex::default(),
-        })
-    }
-
-    // Called on bounded fuser workers. The runtime's I/O driver stays on the
-    // session thread. No per-request task queue or unbounded connection fanout.
-    fn query<T>(
-        &self,
-        run: impl AsyncFnOnce(&mut Conn) -> mysql_async::Result<Option<T>>,
-    ) -> Result<T, Errno> {
-        self.runtime
-            .block_on(async {
-                let mut db = self.pool.get_conn().await?;
-                run(&mut db).await
-            })
-            .map_err(|_| Errno::EIO)?
-            .ok_or(Errno::ENOENT)
+        }
     }
 
     fn resolve(&self, parent: u64, name: &[u8]) -> Result<Node, Errno> {
-        let epoch = self.epoch.load(Ordering::Acquire);
+        let epoch = self.session.epoch();
         let prefetch = {
             let mut window = self.lookups.lock().unwrap();
             if window.epoch == epoch && window.parent == parent {
@@ -218,8 +169,7 @@ impl OceanFs {
                 false
             }
         };
-        let (node, siblings) =
-            self.query(async |db| self.volume.lookup(db, parent, name, prefetch).await)?;
+        let (node, siblings) = self.session.lookup(parent, name, prefetch)?;
         *self.lookups.lock().unwrap() = LookupWindow {
             epoch,
             parent,
@@ -237,16 +187,19 @@ impl OceanFs {
         target: Option<&[u8]>,
         reply: ReplyEntry,
     ) {
-        match self.insert((parent.0, name.as_bytes()), mode, target) {
+        match self
+            .session
+            .insert((parent.0, name.as_bytes()), mode, target)
+        {
             Ok(node) => reply.entry(&TTL, &self.owner.attr(node.id, &node.attr), GENERATION),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(e.into()),
         }
     }
 
     fn data(&self, ino: INodeNo, offset: u64, size: u32, reply: ReplyData) {
-        match self.query(async |db| self.volume.read(db, ino.0, offset, size).await) {
+        match self.session.read(ino.0, offset, size) {
             Ok(bytes) => reply.data(&bytes),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(e.into()),
         }
     }
 
@@ -271,15 +224,15 @@ impl OceanFs {
             .cloned()
             .ok_or(Errno::EBADF)?;
         let mut dir = handle.lock().map_err(|_| Errno::EIO)?;
-        let epoch = self.epoch.load(Ordering::Acquire);
+        let epoch = self.session.epoch();
         if dir.epoch != epoch {
-            dir.cursor = Directory::new(self.volume, ino.0);
+            dir.cursor = self.session.directory(ino.0);
             dir.dots = None;
             dir.epoch = epoch;
         }
         if offset < 2 {
             if dir.dots.is_none() {
-                dir.dots = Some(self.query(async |db| self.volume.dots(db, ino.0).await)?);
+                dir.dots = Some(self.session.dots(ino.0)?);
             }
             for dot in dir.dots.iter().flatten().skip(offset as usize) {
                 let name: &[u8] = if offset == 0 { b"." } else { b".." };
@@ -300,13 +253,7 @@ impl OceanFs {
         let cursor = &mut dir.cursor;
         let rows = match cursor.cached(offset - 2, plus) {
             Some(rows) => rows,
-            None => self
-                .runtime
-                .block_on(async {
-                    let mut db = self.pool.get_conn().await?;
-                    cursor.page(&mut db, offset - 2, plus).await
-                })
-                .map_err(|_| Errno::EIO)?,
+            None => self.session.page(cursor, offset - 2, plus)?,
         };
         for row in rows {
             let kind = match row.kind {
@@ -331,10 +278,10 @@ impl OceanFs {
     }
 }
 
-fn finish(reply: ReplyEmpty, result: Result<(), Errno>) {
+fn finish(reply: ReplyEmpty, result: session::Result<()>) {
     match result {
         Ok(()) => reply.ok(),
-        Err(error) => reply.error(error),
+        Err(error) => reply.error(error.into()),
     }
 }
 
@@ -367,17 +314,17 @@ impl Filesystem for OceanFs {
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.query(async |db| self.volume.stat(db, ino.0).await) {
+        match self.session.stat(ino.0) {
             Ok(node) => reply.attr(&TTL, &self.owner.attr(node.id, &node.attr)),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(e.into()),
         }
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        if self.read_only && flags.acc_mode() != OpenAccMode::O_RDONLY {
+        if self.session.read_only() && flags.acc_mode() != OpenAccMode::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
-        self.opened(ino.0);
+        self.session.opened(ino.0);
         // A read-only close has no dirty pages or errors to report. Avoid
         // FUSE_FLUSH invalidating otherwise hot inode attributes.
         let mut cache = FopenFlags::FOPEN_KEEP_CACHE;
@@ -397,13 +344,13 @@ impl Filesystem for OceanFs {
         _: i32,
         reply: ReplyCreate,
     ) {
-        match self.insert(
+        match self.session.insert(
             (parent.0, name.as_bytes()),
             0o100000 | mode as u16 & 0o7777,
             None,
         ) {
             Ok(node) => {
-                self.opened(node.id);
+                self.session.opened(node.id);
                 reply.created(
                     &TTL,
                     &self.owner.attr(node.id, &node.attr),
@@ -412,7 +359,7 @@ impl Filesystem for OceanFs {
                     FopenFlags::FOPEN_KEEP_CACHE,
                 );
             }
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(e.into()),
         }
     }
 
@@ -464,7 +411,7 @@ impl Filesystem for OceanFs {
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         finish(
             reply,
-            self.change_name(
+            self.session.change_name(
                 (parent.0, name.as_bytes()),
                 Change::Remove { directory: false },
             ),
@@ -474,7 +421,7 @@ impl Filesystem for OceanFs {
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         finish(
             reply,
-            self.change_name(
+            self.session.change_name(
                 (parent.0, name.as_bytes()),
                 Change::Remove { directory: true },
             ),
@@ -498,7 +445,11 @@ impl Filesystem for OceanFs {
             target: (newparent.0, newname.as_bytes()),
             exclusive: flags.contains(RenameFlags::RENAME_NOREPLACE),
         };
-        finish(reply, self.change_name((parent.0, name.as_bytes()), change));
+        finish(
+            reply,
+            self.session
+                .change_name((parent.0, name.as_bytes()), change),
+        );
     }
 
     fn setattr(
@@ -522,9 +473,13 @@ impl Filesystem for OceanFs {
         if uid.is_some_and(|v| v != self.owner.uid) || gid.is_some_and(|v| v != self.owner.gid) {
             return reply.error(Errno::EPERM);
         }
-        match self.edit(ino.0, Edit::Set { size, mode, mtime }) {
+        let mtime = mtime.map(|value| match value {
+            TimeOrNow::Now => Mtime::Now,
+            TimeOrNow::SpecificTime(t) => Mtime::SpecificTime(t),
+        });
+        match self.session.edit(ino.0, Edit::Set { size, mode, mtime }) {
             Ok(node) => reply.attr(&TTL, &self.owner.attr(node.id, &node.attr)),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(e.into()),
         }
     }
 
@@ -545,9 +500,9 @@ impl Filesystem for OceanFs {
         if data.is_empty() {
             return reply.written(0);
         }
-        match self.edit(ino.0, Edit::Write { offset, data }) {
+        match self.session.edit(ino.0, Edit::Write { offset, data }) {
             Ok(_) => reply.written(data.len() as u32),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(e.into()),
         }
     }
 
@@ -572,7 +527,7 @@ impl Filesystem for OceanFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        finish(reply, self.closed(ino.0));
+        finish(reply, self.session.closed(ino.0));
     }
 
     fn read(
@@ -595,10 +550,10 @@ impl Filesystem for OceanFs {
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.opened(ino.0);
+        self.session.opened(ino.0);
         let dir = OpenDir {
-            epoch: self.epoch.load(Ordering::Acquire),
-            cursor: Directory::new(self.volume, ino.0),
+            epoch: self.session.epoch(),
+            cursor: self.session.directory(ino.0),
             dots: None,
         };
         self.dirs
@@ -642,7 +597,7 @@ impl Filesystem for OceanFs {
         reply: ReplyEmpty,
     ) {
         self.dirs.lock().unwrap().remove(&fh.0);
-        finish(reply, self.closed(ino.0));
+        finish(reply, self.session.closed(ino.0));
     }
 }
 #[cfg(test)]
