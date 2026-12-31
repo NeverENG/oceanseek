@@ -1,4 +1,4 @@
-//! One worker per read-only mount. The Linux mount namespace is the session
+//! One worker per mount. The Linux mount namespace is the session
 //! registry. The worker's stdout pipe is used only for the startup handshake.
 use anyhow::{Context, Result, bail, ensure};
 use fuser::{Config, MountOption, Session};
@@ -6,7 +6,7 @@ use mysql_async::{OptsBuilder, Pool, PoolConstraints};
 use nix::{errno::Errno, mount::umount, unistd::setsid};
 use oceanfs::{
     catalog::{self, Workspace},
-    fuse::ReadOnly,
+    fuse::OceanFs,
     volume::Volume,
 };
 use std::{
@@ -89,14 +89,16 @@ pub fn active() -> Result<std::collections::HashMap<Volume, PathBuf>> {
         .collect())
 }
 
-pub fn start(name: &Workspace, path: &Path) -> Result<()> {
+pub fn start(name: &Workspace, path: &Path, read_only: bool) -> Result<()> {
     let path = path.canonicalize().context("resolve mountpoint")?;
     ensure!(
         path.to_str().is_some(),
         "mountpoint must be UTF-8 for JSON output"
     );
     let mut worker = Command::new(std::env::current_exe()?)
-        .args(["serve", "--", name.as_str()])
+        .arg("serve")
+        .args(read_only.then_some("--read-only"))
+        .args(["--", name.as_str()])
         .arg(path)
         .current_dir("/")
         .stdin(Stdio::null())
@@ -112,8 +114,8 @@ pub fn start(name: &Workspace, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn serve(name: Workspace, path: PathBuf) -> Result<()> {
-    let result = run(name, path).await;
+pub async fn serve(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
+    let result = run(name, path, read_only).await;
     if let Err(error) = &result {
         // The parent closes this pipe once it has seen READY.
         let _ = writeln!(std::io::stdout(), "{error:#}");
@@ -121,11 +123,10 @@ pub async fn serve(name: Workspace, path: PathBuf) -> Result<()> {
     result
 }
 
-async fn run(name: Workspace, path: PathBuf) -> Result<()> {
+async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
     setsid()?;
     let opts = super::options()?;
-    // Only read-only SELECTs use this pool. Retain prepared statements and
-    // avoid resetting a connection after every filesystem request.
+    // All writes use explicit transactions. Keep prepared statements between requests.
     let pool_opts = opts
         .pool_opts()
         .clone()
@@ -154,13 +155,18 @@ async fn run(name: Workspace, path: PathBuf) -> Result<()> {
     config.mount_options = vec![
         MountOption::FSName(source),
         MountOption::Subtype("oceanfs".into()),
-        MountOption::RO,
+        if read_only {
+            MountOption::RO
+        } else {
+            MountOption::RW
+        },
         MountOption::NoAtime,
         MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
-    let session = Session::new(ReadOnly::new(volume, pool), &path, &config)?.spawn()?;
+    let session =
+        Session::new(OceanFs::new(volume, pool, read_only).await?, &path, &config)?.spawn()?;
     // Keep Tokio's I/O driver running while the kernel calls back for getattr.
     tokio::task::spawn_blocking(move || -> Result<()> {
         ensure!(path.metadata()?.is_dir(), "mounted root is not a directory");

@@ -154,6 +154,14 @@ async fn stream_and_fork() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+struct Cleanup<'a>(&'a str);
+#[cfg(target_os = "linux")]
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let _ = cli(&["unmount", self.0]);
+    }
+}
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
 fn read_only_mount() -> Result<()> {
@@ -177,13 +185,7 @@ fn read_only_mount() -> Result<()> {
     }
     run(&["import", input.to_str().unwrap(), &name])?;
     fs::remove_dir_all(&input)?;
-    run(&["mount", &name, point])?;
-    struct Cleanup<'a>(&'a str);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            let _ = cli(&["unmount", self.0]);
-        }
-    }
+    run(&["mount", "--read-only", &name, point])?;
     let guard = Cleanup(point);
     let list: Vec<serde_json::Value> = serde_json::from_slice(&run(&["list"])?)?;
     assert!(list.contains(&serde_json::json!({"name":name, "mounted":true, "mountpoint":point})));
@@ -212,5 +214,162 @@ fn read_only_mount() -> Result<()> {
     let list: Vec<serde_json::Value> = serde_json::from_slice(&run(&["list"])?)?;
     assert!(list.contains(&serde_json::json!({"name":name, "mounted":false, "mountpoint":null})));
     assert!(fs::read_dir(&mount)?.next().is_none());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
+fn writable_mount() -> Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{FileExt, PermissionsExt},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("input");
+    let mount = temp.path().join("work");
+    let point = mount.to_str().unwrap();
+    let name = format!("write-{}", rand::random::<u64>());
+    fs::create_dir(&mount)?;
+    fs::create_dir(&input)?;
+    fs::write(input.join("base"), b"abcdef")?;
+    run(&["import", input.to_str().unwrap(), &name])?;
+    fs::remove_dir_all(&input)?;
+    run(&["mount", &name, point])?;
+    let guard = Cleanup(point);
+
+    let path = mount.join("base");
+    let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    assert_eq!(fs::read(&path)?, b"abcdef");
+    file.write_all_at(&[0, 255], 2)?;
+    assert_eq!(fs::read(&path)?, b"ab\0\xffef");
+    file.write_all_at(b"xy", 9)?;
+    file.sync_all()?;
+    assert_eq!(fs::read(&path)?, b"ab\0\xffef\0\0\0xy");
+    file.set_len(4)?;
+    file.set_len(7)?;
+    assert_eq!(fs::read(&path)?, b"ab\0\xff\0\0\0");
+    assert!(file.set_len(128 << 20).is_err());
+    assert_eq!(fs::read(&path)?, b"ab\0\xff\0\0\0");
+    file.set_len(0)?;
+    assert_eq!(fs::metadata(&path)?.len(), 0);
+    file.write_all_at(b"original", 0)?;
+
+    // Warm negative dentries, attributes and the directory stream before mutations.
+    let dir = mount.join("sub");
+    assert!(!dir.try_exists()?);
+    assert_eq!(fs::read_dir(&mount)?.count(), 1);
+    fs::create_dir(&dir)?;
+    assert_eq!(fs::read_dir(&mount)?.count(), 2);
+    let replacement = dir.join("new");
+    fs::write(&replacement, b"replacement")?;
+    assert!(fs::remove_dir(&dir).is_err());
+    fs::rename(&replacement, &path)?;
+    assert_eq!(fs::read(&path)?, b"replacement");
+    file.write_all_at(b"OLD", 0)?;
+    let mut old = [0; 8];
+    file.read_exact_at(&mut old, 0)?;
+    assert_eq!(&old, b"OLDginal");
+    drop(file);
+    assert_eq!(fs::read(&path)?, b"replacement");
+    fs::write(&path, [255, 0])?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o750))?;
+    symlink("../base", dir.join("link"))?;
+    assert_eq!(fs::read(dir.join("link"))?, [255, 0]);
+
+    // Compare unaligned writes against an in-memory model across page boundaries.
+    let random = dir.join("random");
+    let mut expected = vec![0x81; 131_077];
+    fs::write(&random, &expected)?;
+    let writer = fs::OpenOptions::new().write(true).open(&random)?;
+    for offset in [0usize, 4093, 65535, 127, 131_075, 139_100] {
+        let patch = [0, 0xff, offset as u8, 0x82, 0];
+        writer.write_all_at(&patch, offset as u64)?;
+        expected.resize(expected.len().max(offset + patch.len()), 0);
+        expected[offset..offset + patch.len()].copy_from_slice(&patch);
+        ensure!(fs::read(&random)? == expected, "cache mismatch at {offset}");
+    }
+    drop(writer);
+    fs::rename(&random, mount.join("saved"))?;
+
+    let deleted = dir.join("gone");
+    let open = fs::File::create(&deleted)?;
+    fs::remove_file(&deleted)?;
+    open.write_all_at(b"alive", 0)?;
+    drop(open);
+    assert!(!deleted.try_exists()?);
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    let log = mount.join("log");
+    fs::write(&log, [])?;
+    std::thread::scope(|scope| {
+        for tag in 1..=4u8 {
+            let log = &log;
+            scope.spawn(move || {
+                let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
+                for _ in 0..16 {
+                    file.write_all(&[tag; 32]).unwrap();
+                }
+                file.sync_data().unwrap();
+            });
+        }
+    });
+    let bytes = fs::read(&log)?;
+    assert_eq!(bytes.len(), 4 * 16 * 32);
+    for tag in 1..=4u8 {
+        assert_eq!(
+            bytes
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .filter(|chunk| **chunk == [tag; 32])
+                .count(),
+            16
+        );
+    }
+    drop(guard);
+    run(&["mount", &name, point])?;
+    let _guard = Cleanup(point);
+    assert_eq!(fs::read(&log)?, bytes);
+    ensure!(
+        fs::read(mount.join("saved"))? == expected,
+        "persisted random writes differ"
+    );
+    assert_eq!(fs::read(&path)?, [255, 0]);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o750);
+    fs::remove_file(dir.join("link"))?;
+    fs::remove_dir(&dir)?;
+    assert!(!dir.try_exists()?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
+fn fork_while_mounted() -> Result<()> {
+    use std::io::Write;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("base");
+    let trial = temp.path().join("trial");
+    fs::create_dir(&base)?;
+    fs::create_dir(&trial)?;
+    let name = format!("parent-{}", rand::random::<u64>());
+    let child = format!("{name}-child");
+    let parent_path = base.to_str().unwrap();
+    let child_path = trial.to_str().unwrap();
+    run(&["import", parent_path, &name])?;
+    run(&["mount", &name, parent_path])?;
+    let _parent = Cleanup(parent_path);
+    let log = base.join("log");
+    fs::write(&log, b"initial")?;
+    let mut handle = fs::OpenOptions::new().append(true).open(&log)?;
+    handle.write_all(b"-before")?;
+    run(&["fork", &name, &child])?;
+    handle.write_all(b"-after")?;
+    run(&["mount", &child, child_path])?;
+    let _child = Cleanup(child_path);
+    assert_eq!(fs::read(trial.join("log"))?, b"initial-before");
+    fs::write(trial.join("log"), b"child")?;
+    assert_eq!(fs::read(log)?, b"initial-before-after");
     Ok(())
 }

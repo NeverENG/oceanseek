@@ -25,16 +25,20 @@ enum Command {
         input: PathBuf,
         workspace: Workspace,
     },
-    /// Mount a workspace read-only on Linux.
+    /// Mount a workspace on Linux.
     Mount {
         workspace: Workspace,
         mountpoint: PathBuf,
+        #[arg(long)]
+        read_only: bool,
     },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     Serve {
         workspace: Workspace,
         mountpoint: PathBuf,
+        #[arg(long)]
+        read_only: bool,
     },
     /// Branch a workspace at the database snapshot.
     Fork {
@@ -102,12 +106,14 @@ async fn run(command: Command) -> Result<()> {
         Command::Mount {
             workspace,
             mountpoint,
-        } => mount::start(&workspace, &mountpoint)?,
+            read_only,
+        } => mount::start(&workspace, &mountpoint, read_only)?,
         #[cfg(target_os = "linux")]
         Command::Serve {
             workspace,
             mountpoint,
-        } => mount::serve(workspace, mountpoint).await?,
+            read_only,
+        } => mount::serve(workspace, mountpoint, read_only).await?,
         #[cfg(target_os = "linux")]
         Command::Unmount { mountpoint } => mount::stop(&mountpoint)?,
         #[cfg(not(target_os = "linux"))]
@@ -138,6 +144,7 @@ mod tests {
                 Command::Mount {
                     workspace: main.clone(),
                     mountpoint: "./work".into(),
+                    read_only: false,
                 },
             ),
             (

@@ -1,7 +1,7 @@
 # OceanFS
 
 A Linux workspace filesystem for [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15).
-The draft supports import, native database fork, listing and read-only Linux mounts. See [the design](DESIGN.md)
+The draft supports import, native database fork, listing and writable Linux mounts. See [the design](DESIGN.md)
 for the target architecture and the ten acceptance scenarios.
 
 ```text
@@ -53,7 +53,7 @@ Expected output on a fresh tenant
 | `oceanfs import ./input main` | Load a read-only directory tree and publish the volume |
 | `oceanfs fork main trial` | Execute one native fork and publish after a root probe |
 | `oceanfs list` | Print published names and current mount paths in binary name order |
-| `oceanfs mount main ./work` | Start a read-only Linux FUSE session |
+| `oceanfs mount main ./work` | Start a writable Linux FUSE session. Use `--read-only` for inspection |
 | `oceanfs unmount ./work` | Unmount without removing the volume |
 | `oceanfs drop trial` | Pending lifecycle checks and removal |
 
@@ -68,7 +68,7 @@ without a name. Check the volume ID in the error and the catalog before retrying
 The unique workspace constraint arbitrates concurrent publication. This draft
 does not automatically reclaim losing volumes or retry ambiguous DDL.
 
-## Read-only Linux mounts
+## Linux mounts
 
 Use a Linux host with access to `/dev/fuse` and install the distribution's
 `fuse3` package for unprivileged mounts. Choose an empty directory with a
@@ -79,42 +79,73 @@ mkdir ./work
 ./target/release/oceanfs mount main ./work
 ./target/release/oceanfs list
 ls -la ./work
+printf 'hello\n' > ./work/note
+printf 'again\n' >> ./work/note
 rg --files ./work
 ./target/release/oceanfs unmount ./work
 ```
 
 The CLI waits for the kernel handshake and a successful root stat. Each
 mount runs in a separate worker with four FUSE threads and up to four
-connections. The kernel enforces read-only access and Unix permissions.
+connections. The kernel enforces Unix permissions and the optional read-only flag.
 The owner is the mounting user. Raw symlink targets are preserved, including
 those that resolve outside the mount. Only use trusted trees or an isolated
 environment.
 
-Keep volume tables immutable while mounted. The kernel caches positive and
+Use one mount per volume in a single mount namespace. Multiple local processes
+can share that mount. Send all writes through it. The kernel caches positive and
 negative lookups and attributes for 60 seconds and can retain file pages,
 directory listings and symlink targets across opens. Out-of-band SQL writes
 have no invalidation channel. Mount status comes from the calling process's
 Linux mount namespace. A busy mount is left intact on unmount failure.
 
+## Write semantics
+
+Each FUSE write commits its content and attributes in one database transaction
+before replying. A large system call may span several requests. Kernel
+writeback caching is disabled. An append at EOF uses OceanSeek
+`LOB_WRITEAPPEND` after locking the file row. Linux resolves the append offset.
+Only the MariaDB compatibility path uses `CONCAT` for append. Ambiguous
+commits are never retried.
+
+| Operation | Current behavior |
+| --- | --- |
+| Complete replacement or truncate to zero | Assign a binary value directly |
+| Overwrite in the middle | Preserve both untouched slices with server-side SUBSTR and CONCAT |
+| Shorten to a nonzero size | Keep a prefix with SUBSTR |
+| Extend or write past EOF | Append zero bytes before the payload |
+| Rename over an existing file | Replace the name atomically. Existing handles keep the old object until release |
+
+SQL expressions may rebuild the entire result. The draft bounds splice and
+nonzero shrink results at 64 MiB and zero filling at 16 MiB per request.
+Larger requests in those paths return EFBIG. Server packet and transaction
+limits may be lower. Ordinary sequential append and truncate-to-zero avoid
+these rebuild limits. Sparse allocation, hard links, writable mmap, owner
+changes and full POSIX compatibility are outside the current contract.
+A crash or fork during the lifetime of an unlinked open file may leave an
+unreferenced object pending reclamation.
+
 ## Opt-in CLI tests
 
 Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names and
 leave volumes in place. The first test also works against local MySQL 8.4.
-The mount test requires Linux FUSE. Only the final test needs native OceanSeek features.
+Mount tests require Linux FUSE. MariaDB can exercise the first three paths
+with a small input tree. The final two tests need native OceanSeek features.
 
 ```sh
 cargo test --locked --test oceanseek import_and_list -- --ignored
 cargo test --locked --test oceanseek read_only_mount -- --ignored
+cargo test --locked --test oceanseek writable_mount -- --ignored
 cargo test --locked --test oceanseek stream_and_fork -- --ignored
+cargo test --locked --test oceanseek fork_while_mounted -- --ignored
 ```
 
-The first test removes its input after import, then checks binary content,
-directory pagination, symlinks and failure visibility. The mount test covers
-binary names, cached reads, EOF, busy unmount and write rejection. The final
-test appends multiple binary chunks and checks isolation after a source update.
+The writable test compares binary edits with a byte-vector model, checks
+concurrent appends and open-file replacement, and verifies persistence on
+remount. The mounted fork test keeps a file open across the snapshot and
+checks changes on both sides.
 
 ## Remaining work
 
-Writable mounts need transactional changes and cache invalidation. Safe drop
-needs lifecycle coordination. Validate native fork readiness, LOB append and
-recovery on OceanSeek before running the full #15 suite.
+Coordinate safe workspace drop and orphan recovery. Validate native LOB
+append, fork readiness, write amplification and the full #15 suite on OceanSeek.
