@@ -70,6 +70,20 @@ pub async fn publish(db: &mut impl Queryable, volume: Volume, name: &Workspace) 
     Ok(changed == 1)
 }
 
+/// A new tenant has no catalog until the first import. Listing is read-only.
+pub async fn names(db: &mut impl Queryable) -> Result<Vec<String>> {
+    match db
+        .query(
+            "SELECT workspace FROM oceanfs_catalog.volumes
+                    WHERE workspace IS NOT NULL ORDER BY workspace",
+        )
+        .await
+    {
+        Err(mysql_async::Error::Server(e)) if matches!(e.code, 1049 | 1146) => Ok(Vec::new()),
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

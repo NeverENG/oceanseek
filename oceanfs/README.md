@@ -1,7 +1,7 @@
 # OceanFS
 
 A Linux workspace filesystem for [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15).
-This draft establishes the storage and CLI contracts. See [the design](DESIGN.md)
+The draft supports import, native database fork and listing published workspaces. See [the design](DESIGN.md)
 for the target architecture and the ten acceptance scenarios.
 
 ```text
@@ -28,35 +28,63 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-All six commands parse their arguments. Execution currently reports an error
-and exits with status 1. No CLI invocation creates a database or a mount yet.
-
-| Command | Intended operation |
-| --- | --- |
-| `oceanfs import ./input main` | Import a tree and publish the volume |
-| `oceanfs mount main ./work` | Start a Linux FUSE session |
-| `oceanfs fork main trial` | Fork the database and publish the branch |
-| `oceanfs list` | List published names and live mounts |
-| `oceanfs unmount ./work` | Detach a session and keep its volume |
-| `oceanfs drop trial` | Unpublish and remove an idle volume |
-
-## Opt-in storage test
-
-Use a fresh, disposable local OceanSeek MySQL-mode tenant with CREATE DATABASE
-and FORK DATABASE privileges. Set OCEANFS_TEST_URL to its MySQL connection URL
-in the environment. The minimal driver build uses no TLS. Use a local connection.
+Set `OCEANFS_URL` to the MySQL URL of a local, dedicated OceanSeek
+MySQL-mode tenant. The login needs database and table creation, DML and
+`FORK DATABASE` privileges. The minimal client build uses no TLS. Use a local
+connection and keep credentials out of command arguments.
 
 ```sh
-cargo test --locked --test oceanseek -- --ignored
+# Example endpoint. Supply credentials through your local environment.
+export OCEANFS_URL='mysql://user@127.0.0.1:2881/'
+cargo build --release --locked
+./target/release/oceanfs import ./input main
+./target/release/oceanfs fork main trial
+./target/release/oceanfs list
 ```
 
-This test creates the catalog and two fixed-ID volumes. It checks publication,
-binary directory names, switching to PLUS mid-scan and isolation of a fork
-from a subsequent source update. It leaves the databases for inspection.
-Use a fresh tenant for each run.
+Expected output on a fresh tenant
+
+```json
+[{"mounted":false,"mountpoint":null,"name":"main"},{"mounted":false,"mountpoint":null,"name":"trial"}]
+```
+
+| Command | Current behavior |
+| --- | --- |
+| `oceanfs import ./input main` | Load a read-only directory tree and publish the volume |
+| `oceanfs fork main trial` | Execute one native fork and publish after a root probe |
+| `oceanfs list` | Print published names in binary name order. All volumes are unmounted in this draft |
+| `oceanfs mount main ./work` | Pending Linux FUSE session support |
+| `oceanfs unmount ./work` | Pending session teardown |
+| `oceanfs drop trial` | Pending lifecycle checks and removal |
+
+Keep the input unchanged for the duration of import. Each directory is sorted
+by raw filename bytes before assigning consecutive sibling IDs. Inserts batch
+up to 256 files with a 1 MiB content budget. Larger regular files start with an
+empty LOB and use 1 MiB `LOB_WRITEAPPEND` segments. Symlinks store the literal
+target. Special files fail the import.
+
+Pending commands exit nonzero. A failed build can leave a registered volume
+without a name. Check the volume ID in the error and the catalog before retrying.
+The unique workspace constraint arbitrates concurrent publication. This draft
+does not automatically reclaim losing volumes or retry ambiguous DDL.
+
+## Opt-in CLI tests
+
+Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names and
+leave volumes in place. The first test also works against local MySQL 8.4.
+The second requires native OceanSeek features.
+
+```sh
+cargo test --locked --test oceanseek import_and_list -- --ignored
+cargo test --locked --test oceanseek stream_and_fork -- --ignored
+```
+
+The first test removes its input after import, then checks binary content,
+directory pagination, symlinks and failure visibility. The second appends
+multiple binary chunks and checks fork isolation after a source update.
 
 ## Remaining work
 
-Connect the CLI to the daemon, implement import and file operations, and wire
-the Linux mount callbacks, directory offsets and invalidation. Validate fork
-readiness, recovery and teardown on OceanSeek before running the #15 suite.
+Implement the mount service and file operations, wire directory offsets and
+invalidation, and add safe teardown. Validate readiness and recovery on
+OceanSeek before running the #15 suite.

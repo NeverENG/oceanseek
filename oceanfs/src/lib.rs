@@ -3,4 +3,8 @@ pub mod catalog;
 pub mod directory;
 #[cfg(target_os = "linux")]
 pub mod fuse;
+mod import;
 pub mod volume;
+mod workspace;
+
+pub use workspace::{Source, create};

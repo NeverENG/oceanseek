@@ -1,0 +1,55 @@
+use crate::{
+    catalog::{self, Workspace},
+    import,
+    volume::Volume,
+};
+use anyhow::{Context, Result, ensure};
+use mysql_async::Conn;
+use std::path::Path;
+
+pub enum Source<'a> {
+    Tree(&'a Path),
+    Branch(Volume),
+}
+
+/// The name is the publication boundary. Never retry DDL or drop a database
+/// on an ambiguous error: a lost response may follow a successful commit.
+pub async fn create(db: &mut Conn, target: &Workspace, source: Source<'_>) -> Result<Volume> {
+    if let Source::Tree(path) = source {
+        ensure!(
+            path.symlink_metadata()?.is_dir(),
+            "expected a directory: {}",
+            path.display()
+        );
+        catalog::initialize(db).await?;
+    }
+    ensure!(
+        catalog::resolve(db, target).await?.is_none(),
+        "workspace already exists: {}",
+        target.as_str()
+    );
+    let volume = Volume(rand::random());
+    catalog::register(db, volume).await?;
+    let build = async {
+        match source {
+            Source::Branch(parent) => parent.fork_to(db, volume).await?,
+            Source::Tree(path) => {
+                volume.create(db).await?;
+                import::load(db, volume, path).await?;
+            }
+        }
+        volume.wait_for_root(db).await?;
+        ensure!(
+            catalog::publish(db, volume, target).await?,
+            "volume already published or missing"
+        );
+        Ok(volume)
+    };
+    build.await.with_context(|| {
+        format!(
+            "creating workspace {} (volume {})",
+            target.as_str(),
+            volume.database()
+        )
+    })
+}

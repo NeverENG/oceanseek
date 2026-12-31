@@ -39,6 +39,32 @@ impl Volume {
         .await
     }
 
+    /// Probe both schemas by root ID. Retry visibility delays only, never the DDL.
+    pub(crate) async fn wait_for_root(self, db: &mut impl Queryable) -> anyhow::Result<()> {
+        let name = self.database();
+        let sql = format!(
+            "SELECT f.mode FROM {name}.files f LEFT JOIN {name}.entries e ON e.parent_id=f.id
+             WHERE f.id=? AND f.parent_id=f.id LIMIT 1"
+        );
+        for attempt in 0..=7 {
+            match db.exec_first::<u16, _, _>(&sql, (ROOT,)).await {
+                Ok(Some(mode)) => {
+                    anyhow::ensure!(mode & 0o170000 == 0o040000, "invalid root directory");
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(mysql_async::Error::Server(e))
+                    if matches!(e.code, 1049 | 1146) && attempt < 7 => {}
+                Err(error) => return Err(error.into()),
+            }
+            if attempt == 7 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10 << attempt)).await;
+        }
+        anyhow::bail!("missing root directory")
+    }
+
     pub async fn fork_to(self, db: &mut impl Queryable, target: Volume) -> Result<()> {
         db.query_drop(format!(
             "FORK DATABASE {} TO {}",

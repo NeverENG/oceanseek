@@ -1,12 +1,16 @@
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use oceanfs::catalog::Workspace;
+use mysql_async::{Conn, Opts};
+use oceanfs::{
+    Source,
+    catalog::{self, Workspace},
+    create,
+};
+use serde_json::json;
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "OceanSeek-backed workspaces (draft CLI, execution pending)"
-)]
+#[command(version, about = "OceanSeek-backed workspaces")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -37,10 +41,52 @@ enum Command {
     Drop { workspace: Workspace },
 }
 
-fn main() -> ExitCode {
-    let _cli = Cli::parse();
-    eprintln!("oceanfs: command execution is not implemented in this draft");
-    ExitCode::FAILURE
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run(Cli::parse().command).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("oceanfs: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn connect() -> Result<Conn> {
+    let url =
+        std::env::var("OCEANFS_URL").context("set OCEANFS_URL to the OceanSeek MySQL endpoint")?;
+    let opts = Opts::from_url(&url).map_err(|_| anyhow::anyhow!("invalid OCEANFS_URL"))?;
+    Ok(Conn::new(opts).await?)
+}
+
+async fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Import { input, workspace } => {
+            create(&mut connect().await?, &workspace, Source::Tree(&input)).await?;
+        }
+        Command::Fork { source, target } => {
+            let mut db = connect().await?;
+            let parent = catalog::resolve(&mut db, &source)
+                .await?
+                .with_context(|| format!("unknown workspace: {}", source.as_str()))?;
+            create(&mut db, &target, Source::Branch(parent)).await?;
+        }
+        Command::List => {
+            // This CLI cannot create a mount yet. Join session state here when
+            // the mount service lands.
+            let rows: Vec<_> = catalog::names(&mut connect().await?)
+                .await?
+                .into_iter()
+                .map(|name| json!({"name": name, "mounted": false, "mountpoint": null}))
+                .collect();
+            serde_json::to_writer(std::io::stdout().lock(), &rows)?;
+            println!();
+        }
+        Command::Mount { .. } | Command::Unmount { .. } | Command::Drop { .. } => {
+            bail!("mount, unmount and drop are not implemented yet")
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
