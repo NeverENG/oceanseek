@@ -783,8 +783,10 @@ name = "oceanfs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "fuser",
+ "futures-util",
  "mysql_async",
  "nix",
  "rand",

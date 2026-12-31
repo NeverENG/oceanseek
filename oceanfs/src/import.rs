@@ -7,11 +7,14 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use mysql_async::{Conn, Value, prelude::Queryable};
 use std::{
+    collections::VecDeque,
     fs::{self, File, Metadata},
     io::Read,
     os::unix::{ffi::OsStringExt, fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+pub(crate) mod direct;
 
 const MAX_ROWS: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
@@ -154,58 +157,101 @@ async fn append(db: &mut Conn, database: &str, id: u64, file: &mut File, size: u
     Ok(())
 }
 
+struct Node {
+    parent: u64,
+    id: u64,
+    name: Vec<u8>,
+    path: PathBuf,
+    meta: Metadata,
+    payload: Payload,
+}
+
+// Breadth first, with siblings sorted by raw bytes. Both files.id and
+// entries.(parent_id, name) are strictly increasing, even across empty dirs.
+fn walk(root: &Path) -> impl Iterator<Item = Result<Node>> {
+    let mut pending = VecDeque::from([(ROOT, root.to_owned())]);
+    let mut siblings = Vec::<fs::DirEntry>::new().into_iter();
+    let mut parent = ROOT;
+    let mut id = ROOT;
+    let mut next = move || -> Result<Option<Node>> {
+        let child = loop {
+            if let Some(child) = siblings.next() {
+                break child;
+            }
+            let Some((dir, path)) = pending.pop_front() else {
+                return Ok(None);
+            };
+            parent = dir;
+            let mut children = fs::read_dir(&path)
+                .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+                .with_context(|| format!("reading {}", path.display()))?;
+            children.sort_by_cached_key(|child| child.file_name());
+            siblings = children.into_iter();
+        };
+        id += 1;
+        let path = child.path();
+        let meta = child.metadata()?;
+        let name = child.file_name().into_vec();
+        ensure!(name.len() <= 255, "name too long: {}", path.display());
+        let payload =
+            Payload::read(&path, &meta).with_context(|| format!("reading {}", path.display()))?;
+        if payload.kind == DIRECTORY {
+            pending.push_back((id, path.clone()));
+        }
+        Ok(Some(Node {
+            parent,
+            id,
+            name,
+            path,
+            meta,
+            payload,
+        }))
+    };
+    std::iter::from_fn(move || next().transpose())
+}
+
 pub(crate) async fn load(db: &mut Conn, volume: Volume, root: &Path) -> Result<()> {
     let database = volume.database();
     let mut batch = Batch::default();
     let meta = root.symlink_metadata()?;
     ensure!(meta.is_dir(), "import root must be a directory");
     batch.files.push(file_row(ROOT, ROOT, &meta, 0, None)?);
-    let mut pending = std::collections::VecDeque::from([(ROOT, root.to_owned())]);
-    let mut id = ROOT;
-    while let Some((parent, path)) = pending.pop_front() {
-        // Siblings receive consecutive IDs in the same order as the entries PK.
-        let mut children = fs::read_dir(&path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .collect::<std::io::Result<Vec<_>>>()?;
-        children.sort_by_cached_key(|child| child.file_name());
-        for child in children {
-            let path = child.path();
-            let meta = child.metadata()?;
-            let name = child.file_name().into_vec();
-            ensure!(name.len() <= 255, "name too long: {}", path.display());
-            id += 1;
-            let Payload {
-                kind,
-                size,
-                content,
-                stream,
-            } = Payload::read(&path, &meta)
-                .with_context(|| format!("reading {}", path.display()))?;
-            if kind == DIRECTORY {
-                pending.push_back((id, path.clone()));
-            }
-            let bytes = name.len() + content.as_ref().map_or(0, Vec::len);
-            if batch.files.len() >= MAX_ROWS || batch.bytes + bytes > MAX_BYTES {
-                batch.flush(db, &database).await?;
-            }
-            batch
-                .files
-                .push(file_row(id, parent, &meta, size, content)?);
-            batch
-                .entries
-                .push([Value::from(parent), name.into(), id.into(), kind.into()]);
-            batch.bytes += bytes;
-            if let Some(mut file) = stream {
-                batch.flush(db, &database).await?;
-                append(db, &database, id, &mut file, size)
-                    .await
-                    .with_context(|| format!("appending {}", path.display()))?;
-                ensure!(
-                    file.metadata()?.len() == size,
-                    "file changed: {}",
-                    path.display()
-                );
-            }
+    for node in walk(root) {
+        let Node {
+            id,
+            parent,
+            name,
+            path,
+            meta,
+            payload,
+        } = node?;
+        let Payload {
+            kind,
+            size,
+            content,
+            stream,
+        } = payload;
+        let bytes = name.len() + content.as_ref().map_or(0, Vec::len);
+        if batch.files.len() >= MAX_ROWS || batch.bytes + bytes > MAX_BYTES {
+            batch.flush(db, &database).await?;
+        }
+        batch
+            .files
+            .push(file_row(id, parent, &meta, size, content)?);
+        batch
+            .entries
+            .push([Value::from(parent), name.into(), id.into(), kind.into()]);
+        batch.bytes += bytes;
+        if let Some(mut file) = stream {
+            batch.flush(db, &database).await?;
+            append(db, &database, id, &mut file, size)
+                .await
+                .with_context(|| format!("appending {}", path.display()))?;
+            ensure!(
+                file.metadata()?.len() == size,
+                "file changed: {}",
+                path.display()
+            );
         }
     }
     batch.flush(db, &database).await

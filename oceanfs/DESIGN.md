@@ -221,7 +221,12 @@ WHERE session_id = CONNECTION_ID();
 
 ## 7. Import 与 Fork 的性能取舍
 
-首版先用 `mysql_async` 的二进制参数批量 INSERT。它能直接处理任意文件字节，部署简单，但刚提交的数据可能仍在 MemTable，后续分叉可能需要重写。保留一条可选实验路线，用同一驱动的 LOCAL INFILE 数据流尝试 Full Direct Load。只有二进制往返正确、实际命中旁路路径且端到端有收益时才考虑切换。
+默认使用 `mysql_async` 参数化批量 INSERT，大文件分段追加。面向反复分叉的模板卷，`import --direct` 可以在首次导入时构造共享 Major。两条路径共用目录遍历、两张表和 Catalog 发布条件。性能取舍见[对照实测](PERFORMANCE.md#full-direct-load)。
+
+1. 广度优先遍历，兄弟节点按名称原始字节排序，依次分配 ID。因此 `files.id` 与 `entries.(parent_id,name)` 分别单调递增。两个有界队列向两个 TCP 连接供数，两个 `LOAD DATA /*+ DIRECT(false,0) PARALLEL(2) QUERY_TIMEOUT(600000000) */ LOCAL INFILE` 可以重叠执行。每条语句请求 10 分钟超时，避免大批量导入受默认 10 秒限制。空目录树仅装载根节点。
+2. 使用 binary 字符集，按字节转义控制字符与反斜杠。内容放首列，数字 ID 放末列，保留 NULL、空文件和字面量 `\N` 的区别。一次性处理器只发送遍历产生的数据。客户端分块传输，服务端仍需缓冲完整记录，转义后文件内容上限为 64 MiB 减 256 字节。
+3. 两条 DDL 独立提交。遍历成功、两表受影响行数与预期相符、无警告且根可读后才发布。失败时保留未发布卷用于显式回收。CLI 不重放失败语句，也不修改租户配置。
+4. [优化器](../src/sql/optimizer/ob_direct_load_optimizer_ctx.cpp#L439)解析排序选项与装载方式。[共享存储全量路径](../src/storage/ddl/ob_direct_insert_sstable_ctx_new.cpp#L2352)使用 `EXEC_MODE_OUTPUT` 和 `MAJOR_MERGE`。[LOB 写入器](../src/storage/ddl/ob_lob_macro_block_writer.cpp#L264)先写完行外数据的 Meta 和 Piece，再把 locator 交给主表。fork 逐个判断 SSTable 是否可复用，后续增量仍有独立的安全检查。
 
 | 源码依据 | 对设计的影响 |
 |---|---|

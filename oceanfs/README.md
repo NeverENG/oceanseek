@@ -65,6 +65,32 @@ up to 256 files with a 1 MiB content budget. Larger regular files start with an
 empty LOB and use 1 MiB `LOB_WRITEAPPEND` segments. Symlinks store the literal
 target. Special files fail the import.
 
+### Import a template for repeated forks
+
+```sh
+./target/release/oceanfs import --direct ./input template
+./target/release/oceanfs fork template trial
+```
+
+Use this option on a trusted OceanSeek shared-storage endpoint with TCP,
+Full Direct Load and LOCAL INFILE enabled. The CLI disables automatic Unix
+socket selection for this import. It walks the tree once, streams two
+ordered tables over two connections and publishes only after both succeed.
+The one-shot handlers supply bytes from the walk and never open a path
+requested by the server. The two statements request a ten-minute timeout.
+There is no intermediate file or tenant-wide merge.
+
+[Local measurements](PERFORMANCE.md#full-direct-load) show the trade-off.
+Ordinary import is faster on the small fixture. Direct load can make the
+initial LOB blocks immediately shareable across many branches. A server
+that allows fallback can use conventional loading. Verify physical block
+IDs before relying on reuse.
+
+Each escaped file must fit in one 64 MiB parser record, with 256 bytes
+reserved for attributes. NUL, tab, newline, carriage return and backslash
+each take two bytes. Use ordinary import for larger records. A failed load
+leaves the name unpublished. Inspect the volume with `recover` on Linux.
+
 ## Volume lifecycle
 
 Run all control commands on one Linux host in the same mount and network
@@ -176,7 +202,7 @@ unreferenced object pending reclamation.
 Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names. Lifecycle tests delete their own volumes.
 Other tests may leave volumes for inspection. The first test also works against local MySQL 8.4.
 Mount tests require Linux FUSE. MariaDB can exercise the first four paths
-with a small input tree. The final three tests need native OceanSeek features.
+with a small input tree. The final four tests need native OceanSeek features.
 
 ```sh
 cargo test --locked --test oceanseek import_and_list -- --ignored
@@ -186,6 +212,7 @@ cargo test --locked --test oceanseek lifecycle_recovery -- --ignored
 cargo test --locked --test oceanseek stream_and_fork -- --ignored
 cargo test --locked --test oceanseek fork_while_mounted -- --ignored
 cargo test --locked --test oceanseek branch_lifecycle -- --ignored
+cargo test --locked --test oceanseek direct_import -- --ignored
 ```
 
 The writable test compares binary edits with a byte-vector model, checks

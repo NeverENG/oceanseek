@@ -27,6 +27,9 @@ enum Command {
     /// Import a directory into a new workspace.
     Import {
         input: PathBuf,
+        /// Use OceanSeek Full Direct Load for a reusable baseline.
+        #[arg(long)]
+        direct: bool,
         workspace: Workspace,
     },
     /// Mount a workspace on Linux.
@@ -90,8 +93,21 @@ async fn connect() -> Result<Conn> {
 
 async fn run(command: Command) -> Result<()> {
     match command {
-        Command::Import { input, workspace } => {
-            create(&mut connect().await?, &workspace, Source::Tree(&input)).await?;
+        Command::Import {
+            input,
+            workspace,
+            direct,
+        } => {
+            let (mut db, source) = if direct {
+                // LOCAL INFILE needs the TCP packet reader, unavailable on the Unix listener.
+                let opts = options()?;
+                anyhow::ensure!(opts.socket().is_none(), "direct import requires TCP");
+                let opts = mysql_async::OptsBuilder::from_opts(opts).prefer_socket(false);
+                (Conn::new(opts).await?, Source::Direct(&input))
+            } else {
+                (connect().await?, Source::Tree(&input))
+            };
+            create(&mut db, &workspace, source).await?;
         }
         Command::Fork { source, target } => {
             let mut db = connect().await?;
@@ -187,6 +203,7 @@ mod tests {
                 "import ./input main",
                 Command::Import {
                     input: "./input".into(),
+                    direct: false,
                     workspace: main.clone(),
                 },
             ),

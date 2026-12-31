@@ -516,3 +516,36 @@ async fn branch_lifecycle() -> Result<()> {
     run(&["drop", &trial])?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux FUSE, OceanSeek Full Direct Load and LOCAL INFILE"]
+fn direct_import() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let input = tempfile::tempdir()?;
+    let root = input.path();
+    let file = OsStr::from_bytes(b"raw\t\n\xff\\N");
+    let bytes: Vec<u8> = (0..=255).cycle().take(8 * 1024 * 1024 + 7).collect();
+    fs::write(root.join(file), &bytes)?;
+    fs::create_dir(root.join("dir"))?;
+    fs::write(root.join("dir/empty"), [])?;
+    fs::write(root.join("literal"), b"\\N")?;
+    symlink(file, root.join("link"))?;
+    let name = format!("direct-{}", rand::random::<u64>());
+    run(&["import", "--direct", root.to_str().unwrap(), &name])?;
+    input.close()?;
+    let point = tempfile::tempdir()?;
+    let mount = point.path().to_str().unwrap();
+    let child = format!("{name}-trial");
+    run(&["fork", &name, &child])?;
+    for workspace in [&child, &name] {
+        run(&["mount", workspace, mount])?;
+        let _cleanup = Cleanup(mount);
+        assert_eq!(fs::read_link(point.path().join("link"))?.as_os_str(), file);
+        assert_eq!(fs::read(point.path().join(file))?, bytes);
+        assert_eq!(fs::read(point.path().join("literal"))?, b"\\N");
+        assert!(fs::read(point.path().join("dir/empty"))?.is_empty());
+        fs::write(point.path().join(file), b"changed")?;
+    }
+    Ok(())
+}

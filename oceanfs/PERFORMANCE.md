@@ -141,7 +141,7 @@ python3 "$BLOCKS" "$2" "$OBSERVER" "$RPC_PORT" "$USER_LS"
 ```
 
 1. In a separate lab admin session, request a minor freeze after import for
-   the private run. For the shared run request a major freeze instead and
+   the private run. For the older compaction experiment request a major freeze instead and
    verify shared Major IDs on the source tablets. Check the ID types in
    `__all_virtual_tablet_sstable_macro_info` using the query in the probe.
    These tenant-wide operations can affect unrelated workloads.
@@ -152,6 +152,121 @@ python3 "$BLOCKS" "$2" "$OBSERVER" "$RPC_PORT" "$USER_LS"
    are on disk and counts settle. An initial five-second wait missed the
    edits in the private run. Record the sampling window. Use differences
    of `unique_bytes` for the two deltas.
+
+## Full Direct Load
+
+Run the same fixture twice, first with the ordinary command above, then with
+the optional [direct importer](src/import/direct.rs).
+
+```sh
+python3 tests/benchmark.py target/release/oceanfs --direct
+```
+
+Both runs used the same release binary, Linux guest and populated 4.6.3.1
+tenant. They ran consecutively, including the edit and validation phase.
+Both used TCP (`prefer_socket=false`). In this isolated lab the upload
+interval was 5 s, checkpoint interval 1 min and `direct_load_allow_fallback`
+was false. No tenant major freeze was requested. The tenant's frozen SCN
+remained 1. These are single imports with three forks each.
+
+| Import path | Import s | MiB/s | Fork through first correct read, ms | Median ms |
+|---|---:|---:|---|---:|
+| Batched INSERT and LOB append | 1.816 | 17.62 | 295.16, 248.59, 200.64 | 248.59 |
+| Full Direct Load | 5.508 | 5.81 | 206.19, 276.01, 139.90 | 206.19 |
+
+The small fixture cost an extra 3.69 s to load directly. The latency
+samples overlap. Do not extrapolate a first-read speedup from these
+medians. The repeatable difference was in the blocks the forks referenced.
+
+| Import path | Unique B before | After three forks | After edits | Child reuse at fork |
+|---|---:|---:|---:|---:|
+| Batched INSERT and LOB append | 33,703,043 | 134,809,831 | 134,815,703 | 0% |
+| Full Direct Load | 33,663,763 | 33,663,763 | 33,669,643 | 100% |
+
+Use the [sampling hook](#collect-the-three-samples). Before the first fork,
+request a minor freeze only for the ordinary path and wait for all four
+source tablets. The direct path needs no freeze here. Check
+`base_shared_major_blocks` against `base_blocks` in the probe output.
+The ordinary source had 0 of 25, the direct source 25 of 25, including
+LOB Meta and Piece. After fork DDL drained, 100 references mapped to
+100 and 25 unique blocks respectively. For both runs request a minor
+freeze after edits and repeat each inventory after two seconds to confirm
+stability. All waits and probes are outside the CLI timers. This measures
+SSTable occupancy with the exclusions in the storage experiment.
+The three direct branches shared all 100,991,289 referenced bytes.
+Their edits added 5,880 B. The ordinary branches and edits together
+added 101,112,660 B.
+
+### LOB-heavy input
+
+A separate 256 MiB test used eight 24 MiB files and 64 one MiB files.
+To regenerate the source in an empty directory, use Python 3.12.
+
+```python
+import random
+from pathlib import Path
+
+rng = random.Random(15)
+for prefix, count, size in (("b", 8, 24), ("f", 64, 1)):
+    for i in range(count):
+        Path(f"{prefix}{i}").write_bytes(rng.randbytes(size << 20))
+```
+
+Time the CLI through successful publication, mount the result and compare
+all file SHA-256 digests with the input outside the timer. Use a fresh
+volume each time. The first direct attempt hit the 10 s query timeout
+during commit and left the name unpublished. The CLI now requests
+`QUERY_TIMEOUT(600000000)` for each LOAD only. The 32 MiB runs above
+predate this hint. No tenant setting needs to change for the longer timeout.
+
+| Order | Ordinary s (MiB/s) | Full Direct Load s (MiB/s) |
+|---|---:|---:|
+| Ordinary then direct, successful attempts | 21.73 (11.78) | 14.76 (17.35) |
+| Direct then ordinary | 39.85 (6.42) | 13.66 (18.75) |
+
+The longer statement budget allowed the load to complete. Times exclude the
+failed attempt. Background fork and deletion tasks overlapped some imports.
+Treat these as observations on this deployment. The first successful direct
+volume and one fork matched the input. Of its 156 shared Major blocks, 150
+belonged to LOB Piece. The child matched all 268,854,613 referenced bytes
+by full physical ID. This is a separate two-volume probe using the same
+inventory query with the source and one child selected.
+
+### Transport
+
+With the driver defaults a local connection switched from TCP to
+`run/sql.sock`. LOCAL INFILE then failed with a packet sequence error.
+The [Unix listener](../src/observer/ob_srv_network_frame.cpp#L379)
+uses the legacy [request operator](../deps/oblib/src/rpc/ob_sql_request_operator.cpp#L22)
+whose [read handle](../deps/oblib/src/rpc/ob_sql_request_operator.h#L56)
+is unsupported. The CLI disables socket discovery for direct imports.
+Both connections use the same endpoint.
+
+### Why this works
+
+- [Hint resolution](../src/sql/optimizer/ob_direct_load_optimizer_ctx.cpp#L439)
+  selects the load method and sorting option. The CLI supplies two ordered
+  binary streams via [LOCAL packets](../src/sql/engine/cmd/ob_load_data_file_reader.cpp#L397).
+  [Server fallback](../src/sql/optimizer/ob_direct_load_optimizer_ctx.cpp#L583)
+  can change the execution path. A successful SQL response alone cannot
+  establish physical sharing.
+- The [column check](../src/observer/table_load/ob_table_load_service.cpp#L768)
+  rejects EXTBLOB. OceanFS uses LONGBLOB. For out-of-row values the
+  [LOB writer](../src/storage/ddl/ob_lob_macro_block_writer.cpp#L264)
+  drains Meta and Piece rows before returning a locator. The
+  [64 MiB buffer](../src/sql/engine/cmd/ob_load_data_direct_impl.h#L202)
+  bounds a complete encoded row even though the client sends chunks.
+- [Shared full load](../src/storage/ddl/ob_direct_load_mgr_utils.cpp#L269)
+  uses [output mode and a Major descriptor](../src/storage/ddl/ob_direct_insert_sstable_ctx_new.cpp#L2352).
+  [Fork](../src/storage/ddl/ob_tablet_fork_task.cpp#L925) reuses shared
+  Majors. Later writes still face the Minor snapshot safety checks.
+
+In exploratory runs two sequential loads took 8.97 s with sorting and
+9.54 s with ordered input. Overlapping both ordered loads took 4.80 s.
+Background work differed. The CLI keeps the concurrent version, with
+one bounded queue per table and publication after both complete.
+Ordinary import stays the default. Use direct import when the template
+will be forked repeatedly and duplicate storage is expensive.
 
 ## Why synchronous drop can take minutes
 

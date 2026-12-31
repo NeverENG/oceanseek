@@ -9,13 +9,14 @@ use std::path::Path;
 
 pub enum Source<'a> {
     Tree(&'a Path),
+    Direct(&'a Path),
     Branch(Volume),
 }
 
 /// The name is the publication boundary. Never retry DDL or drop a database
 /// on an ambiguous error: a lost response may follow a successful commit.
 pub async fn create(db: &mut Conn, target: &Workspace, source: Source<'_>) -> Result<Volume> {
-    if let Source::Tree(path) = source {
+    if let Source::Tree(path) | Source::Direct(path) = source {
         ensure!(
             path.symlink_metadata()?.is_dir(),
             "expected a directory: {}",
@@ -33,15 +34,19 @@ pub async fn create(db: &mut Conn, target: &Workspace, source: Source<'_>) -> Re
     let _build = crate::lifecycle::Guard::lock(volume)?;
     let parent = match source {
         Source::Branch(volume) => Some(volume),
-        Source::Tree(_) => None,
+        Source::Tree(_) | Source::Direct(_) => None,
     };
     catalog::register(db, volume, parent).await?;
     let build = async {
         match source {
             Source::Branch(parent) => parent.fork_to(db, volume).await?,
-            Source::Tree(path) => {
+            Source::Tree(path) | Source::Direct(path) => {
                 volume.create(db).await?;
-                import::load(db, volume, path).await?;
+                if matches!(source, Source::Direct(_)) {
+                    import::direct::load(db, volume, path).await?;
+                } else {
+                    import::load(db, volume, path).await?;
+                }
             }
         }
         volume.wait_for_root(db).await?;

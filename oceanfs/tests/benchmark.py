@@ -1,12 +1,12 @@
 """Local #15 workload. Use a disposable Linux tenant. Leaves volumes for inspection."""
 
+import argparse
 import hashlib
 import json
 import os
 import random
 import statistics
 import subprocess
-import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -60,7 +60,7 @@ def report(**metrics):
     print(json.dumps(metrics), flush=True)
 
 
-def main(binary):
+def main(binary, direct):
     def cli(*args):
         subprocess.run([binary, *args], check=True)
 
@@ -68,7 +68,7 @@ def main(binary):
     name = base.name
     point = base / "mount"
     point.mkdir()
-    report(directory=str(base), workspace=name)
+    report(directory=str(base), workspace=name, direct=direct)
 
     @contextmanager
     def mounted(volume):
@@ -93,8 +93,9 @@ def main(binary):
     size = sum(v[1] for v in expected.values() if v[0] == "file")
     probe = Path("d0/f0")
     data = (source / probe).read_bytes()
+    flags = ["--direct"] if direct else []
     start = perf_counter_ns()
-    cli("import", source, name)
+    cli("import", *flags, source, name)
     duration = perf_counter_ns() - start
     original = source.rename(base / "original")
     with mounted(name):
@@ -142,6 +143,8 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 benchmark.py PATH_TO_OCEANFS")
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("--direct", action="store_true", help="use Full Direct Load")
+    args = parser.parse_args()
+    main(args.binary, args.direct)

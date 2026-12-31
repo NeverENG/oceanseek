@@ -75,6 +75,10 @@ def inventory(name, observer, port, ls):
         "volumes": len(volumes),
         "references": len(rows),
         "blocks": len(sizes),
+        "base_blocks": len(base_blocks),
+        "base_shared_major_blocks": sum(
+            "obj_type_str=SHARED_MAJOR_" in block for block in base_blocks
+        ),
         "referenced_bytes": total,
         "unique_bytes": unique,
         "branch_bytes": branch_bytes,
