@@ -90,6 +90,18 @@ by name**. Inspect `list` and the old volume ID in the error.
   ID returned by the diagnostic command, including the `ofs_v_` prefix. Published, mounted, locally locked,
   referenced and unknown IDs are rejected. Never sweep by database prefix.
 
+For a scheduler that owns cleanup, `drop --defer` performs the same safety
+checks and commits retirement, then prints the exact ID. Physical storage
+and the catalog row remain until the scheduler calls `recover`. There is no
+background worker. Persist the ID before scheduling cleanup.
+
+```sh
+old=$(oceanfs drop --defer trial) || exit 1
+oceanfs fork main trial
+# Later, off the branch creation path
+oceanfs recover "$old"
+```
+
 ### Upgrading an earlier draft
 
 Fresh imports create the catalog. For a previous catalog without these two
@@ -197,6 +209,12 @@ before removing any fixture files.
 cargo build --locked
 OCEANFS_URL="$OCEANFS_TEST_URL" sh tests/acceptance.sh
 ```
+
+## Performance
+
+Run the [local #15 benchmark](PERFORMANCE.md) with a release build. It measures
+one validated import and three distinct fork-to-read trials. The optional
+block inventory needs access to OceanSeek virtual tables.
 
 ## Remaining work
 

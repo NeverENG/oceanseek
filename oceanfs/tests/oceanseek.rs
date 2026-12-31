@@ -413,6 +413,7 @@ async fn lifecycle_recovery() -> Result<()> {
     run(&import)?;
     let parent = catalog::resolve(&mut db, &workspace).await?.unwrap();
     let remove = ["drop", &name];
+    let defer = ["drop", "--defer", &name];
     let start = ["mount", &name, mount];
     let guard = Guard::lock(parent)?;
     assert!(!cli(&start)?.status.success());
@@ -420,6 +421,7 @@ async fn lifecycle_recovery() -> Result<()> {
     drop(guard);
     run(&start)?;
     let mounted = Cleanup(mount);
+    assert!(!cli(&defer)?.status.success());
     assert!(!cli(&remove)?.status.success());
     assert_eq!(fs::read(point.path().join("file"))?, b"base");
     drop(mounted);
@@ -436,6 +438,7 @@ async fn lifecycle_recovery() -> Result<()> {
     child.create(&mut db).await?;
     let reclaim = ["recover", &child.database()];
     assert!(!cli(&remove)?.status.success());
+    assert!(!cli(&defer)?.status.success());
     assert!(!cli(&reclaim)?.status.success());
     drop(build);
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&run(&["recover"])?)?;
@@ -443,9 +446,10 @@ async fn lifecycle_recovery() -> Result<()> {
     run(&reclaim)?;
     assert!(!cli(&reclaim)?.status.success());
 
-    // Interrupt retirement before DDL. A reused name must never redirect recovery.
-    db.exec_drop("UPDATE oceanfs_catalog.volumes SET workspace=NULL,retired_at=CURRENT_TIMESTAMP(6) WHERE volume_id=?",
-        (parent.0.as_slice(),)).await?;
+    // A reused name must never redirect deferred reclamation.
+    assert_eq!(run(&defer)?, format!("{}\n", parent.database()).as_bytes());
+    assert!(catalog::resolve(&mut db, &workspace).await?.is_none());
+    assert_eq!(parent.read(&mut db, 2, 0, 4).await?, Some(b"base".to_vec()));
     assert!(!catalog::publish(&mut db, parent, &workspace).await?);
     run(&import)?;
     let current = catalog::resolve(&mut db, &workspace).await?.unwrap();

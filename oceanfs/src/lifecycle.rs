@@ -46,7 +46,7 @@ impl Guard {
     }
 
     /// Only retire a published binding by name, or an unpublished ID by explicit
-    /// recovery. Keep the guard from the mount check until catalog cleanup.
+    /// recovery. The name can be reused as soon as this transaction commits.
     pub async fn retire(&self, db: &mut Conn, expected: Option<&Workspace>) -> Result<()> {
         ensure!(
             !crate::mountinfo::active()?.contains_key(&self.volume),
@@ -87,6 +87,14 @@ impl Guard {
         )
         .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Hold the same guard through DDL. Recovery rechecks the unpublished ID
+    /// even if another process already retired it.
+    pub async fn reclaim(&self, db: &mut Conn, expected: Option<&Workspace>) -> Result<()> {
+        self.retire(db, expected).await?;
+        let id = self.volume.0.as_slice();
         db.query_drop(format!(
             "DROP DATABASE IF EXISTS {}",
             self.volume.database()

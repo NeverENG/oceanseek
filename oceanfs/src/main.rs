@@ -54,7 +54,12 @@ enum Command {
     /// Detach a mount without deleting its volume.
     Unmount { mountpoint: PathBuf },
     /// Remove an unmounted workspace.
-    Drop { workspace: Workspace },
+    Drop {
+        workspace: Workspace,
+        /// Retire the name and print the volume ID for later explicit recovery.
+        #[arg(long)]
+        defer: bool,
+    },
     /// List unpublished volumes or reclaim one by its exact physical ID.
     #[cfg(target_os = "linux")]
     Recover {
@@ -130,20 +135,29 @@ async fn run(command: Command) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         Command::Drop { .. } => bail!("drop requires Linux mount information"),
         #[cfg(target_os = "linux")]
-        Command::Drop { workspace } => {
+        Command::Drop { workspace, defer } => {
             let mut db = connect().await?;
             let guard = Guard::resolve(&mut db, &workspace).await?;
-            guard
-                .retire(&mut db, Some(&workspace))
-                .await
-                .with_context(|| format!("dropping {}", guard.volume().database()))?;
+            let id = guard.volume().database();
+            if defer {
+                guard
+                    .retire(&mut db, Some(&workspace))
+                    .await
+                    .with_context(|| format!("retiring {id}"))?;
+                println!("{id}");
+            } else {
+                guard
+                    .reclaim(&mut db, Some(&workspace))
+                    .await
+                    .with_context(|| format!("dropping {id}"))?;
+            }
         }
         #[cfg(target_os = "linux")]
         Command::Recover { volume } => {
             let mut db = connect().await?;
             if let Some(volume) = volume {
                 Guard::lock(volume)?
-                    .retire(&mut db, None)
+                    .reclaim(&mut db, None)
                     .await
                     .with_context(|| format!("recovering {}", volume.database()))?;
             } else {
@@ -198,7 +212,20 @@ mod tests {
                     mountpoint: "./test".into(),
                 },
             ),
-            ("drop trial", Command::Drop { workspace: trial }),
+            (
+                "drop trial",
+                Command::Drop {
+                    workspace: trial.clone(),
+                    defer: false,
+                },
+            ),
+            (
+                "drop --defer trial",
+                Command::Drop {
+                    workspace: trial,
+                    defer: true,
+                },
+            ),
         ];
         for (args, expected) in cases {
             let argv = std::iter::once("oceanfs").chain(args.split_whitespace());
