@@ -6,6 +6,18 @@ pub struct Volume(pub [u8; 16]);
 
 pub const ROOT: u64 = 1;
 
+impl std::str::FromStr for Volume {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let hex = value
+            .strip_prefix("ofs_v_")
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("expected ofs_v_ followed by 32 hexadecimal digits")?;
+        Ok(Self(u128::from_str_radix(hex, 16).unwrap().to_be_bytes()))
+    }
+}
+
 impl Volume {
     pub fn database(self) -> String {
         format!("ofs_v_{:032x}", u128::from_be_bytes(self.0))
@@ -82,6 +94,9 @@ mod tests {
     #[test]
     fn sql_identifiers_are_fixed_width_and_byte_ordered() {
         let v = Volume(0x1234abcdef_u128.to_be_bytes());
+        assert_eq!(v.database().parse(), Ok(v));
+        assert!("ofs_v_1".parse::<Volume>().is_err());
+        assert!(format!("{};", v.database()).parse::<Volume>().is_err());
         assert_eq!(v.database(), "ofs_v_00000000000000000000001234abcdef");
         assert_eq!(
             Volume([255; 16]).database(),

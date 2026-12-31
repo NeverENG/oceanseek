@@ -1,7 +1,7 @@
 # OceanFS
 
 A Linux workspace filesystem for [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15).
-The draft supports import, native database fork, listing and writable Linux mounts. See [the design](DESIGN.md)
+The CLI supports import, native database fork, listing, writable Linux mounts, unmount and drop. See [the design](DESIGN.md)
 for the target architecture and the ten acceptance scenarios.
 
 ```text
@@ -11,7 +11,7 @@ workspace name  →  oceanfs_catalog.volumes  →  volume database
 ```
 
 The catalog stays outside the fork. Each volume uses a generated SQL identifier.
-The mount worker resolves the workspace once. Its Linux adapter handles FUSE
+The mount worker binds the workspace to a single volume during startup. Its Linux adapter handles FUSE
 requests and caching. A `VolumeSession` holds the physical volume, owns the
 connection pool and commits file and directory changes. File operations do
 not query the catalog. A directory cursor keeps up to 512 rows between replies
@@ -31,7 +31,7 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Set `OCEANFS_URL` to the MySQL URL of a local, dedicated OceanSeek
-MySQL-mode tenant. The login needs database and table creation, DML and
+MySQL-mode tenant. The login needs database and table creation, DML, database deletion and
 `FORK DATABASE` privileges. The minimal client build uses no TLS. Use a local
 connection and keep credentials out of command arguments.
 
@@ -57,7 +57,7 @@ Expected output on a fresh tenant
 | `oceanfs list` | Print published names and current mount paths in binary name order |
 | `oceanfs mount main ./work` | Start a writable Linux FUSE session. Use `--read-only` for inspection |
 | `oceanfs unmount ./work` | Unmount without removing the volume |
-| `oceanfs drop trial` | Pending lifecycle checks and removal |
+| `oceanfs drop trial` | Retire an unmounted name and drop its physical volume on Linux |
 
 Keep the input unchanged for the duration of import. Each directory is sorted
 by raw filename bytes before assigning consecutive sibling IDs. Inserts batch
@@ -65,10 +65,42 @@ up to 256 files with a 1 MiB content budget. Larger regular files start with an
 empty LOB and use 1 MiB `LOB_WRITEAPPEND` segments. Symlinks store the literal
 target. Special files fail the import.
 
-Pending commands exit nonzero. A failed build can leave a registered volume
-without a name. Check the volume ID in the error and the catalog before retrying.
-The unique workspace constraint arbitrates concurrent publication. This draft
-does not automatically reclaim losing volumes or retry ambiguous DDL.
+## Volume lifecycle
+
+Run all control commands on one Linux host in the same mount and network
+namespaces, using one dedicated tenant and one CLI version. The kernel
+tracks mounts and releases the per-volume abstract socket on process exit.
+The catalog tracks a fork's source until the target is published or reclaimed.
+Distinct forks can build concurrently. The unique workspace key arbitrates
+competing names. A rejected build may leave an unpublished volume.
+
+`drop` refuses mounted volumes and volumes with a pending fork. Unmount first,
+including after a mount worker has died. Once the name is retired, a new
+`fork` can reuse it with a different physical ID. Database reclamation can lag
+behind name removal. The command waits for physical database deletion and
+catalog cleanup. Immediately after a fork, server-side locks can keep it
+waiting for minutes. If a command loses its response, **do not retry deletion
+by name**. Inspect `list` and the old volume ID in the error.
+
+- `oceanfs recover` lists unpublished registrations without changing them.
+  A record with `retired: false` can still be building.
+- `oceanfs recover <volume-id>` permanently discards that unpublished volume,
+  including a partial import or fork, or finishes an interrupted drop.
+  Confirm the build and any server-side DDL have stopped first. Use the exact
+  ID returned by the diagnostic command, including the `ofs_v_` prefix. Published, mounted, locally locked,
+  referenced and unknown IDs are rejected. Never sweep by database prefix.
+
+### Upgrading an earlier draft
+
+Fresh imports create the catalog. For a previous catalog without these two
+columns, stop old workers and builders, resolve any pending forks, and run
+this once before upgrading all clients. Per-volume tables are unchanged.
+
+```sql
+ALTER TABLE oceanfs_catalog.volumes
+  ADD COLUMN source_id BINARY(16) NULL,
+  ADD COLUMN retired_at TIMESTAMP(6) NULL DEFAULT NULL;
+```
 
 ## Linux mounts
 
@@ -129,17 +161,19 @@ unreferenced object pending reclamation.
 
 ## Opt-in CLI tests
 
-Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names and
-leave volumes in place. The first test also works against local MySQL 8.4.
-Mount tests require Linux FUSE. MariaDB can exercise the first three paths
-with a small input tree. The final two tests need native OceanSeek features.
+Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names. Lifecycle tests delete their own volumes.
+Other tests may leave volumes for inspection. The first test also works against local MySQL 8.4.
+Mount tests require Linux FUSE. MariaDB can exercise the first four paths
+with a small input tree. The final three tests need native OceanSeek features.
 
 ```sh
 cargo test --locked --test oceanseek import_and_list -- --ignored
 cargo test --locked --test oceanseek read_only_mount -- --ignored
 cargo test --locked --test oceanseek writable_mount -- --ignored
+cargo test --locked --test oceanseek lifecycle_recovery -- --ignored
 cargo test --locked --test oceanseek stream_and_fork -- --ignored
 cargo test --locked --test oceanseek fork_while_mounted -- --ignored
+cargo test --locked --test oceanseek branch_lifecycle -- --ignored
 ```
 
 The writable test compares binary edits with a byte-vector model, checks
@@ -153,7 +187,19 @@ against a dedicated OceanSeek tenant with Linux FUSE available.
 cargo test --locked --test oceanseek -- --ignored --test-threads=1
 ```
 
+Run the ten #15 scenarios as a single black-box walkthrough on Linux with
+standard shell utilities and `sha256sum`. It starts a fresh mount process for
+the persistence check and uses a generated fixture. It prints the temporary
+path and workspace names for inspection. On failure, check for live mounts
+before removing any fixture files.
+
+```sh
+cargo build --locked
+OCEANFS_URL="$OCEANFS_TEST_URL" sh tests/acceptance.sh
+```
+
 ## Remaining work
 
-Coordinate safe workspace drop and orphan recovery. Measure physical
-storage amplification after compaction and run the full #15 acceptance suite.
+Measure physical storage amplification after compaction and run the official
+ranking workload. Recovery of unlinked file rows inside a live volume remains
+separate from reclaiming entire volumes.

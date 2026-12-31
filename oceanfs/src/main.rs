@@ -1,8 +1,12 @@
 #[cfg(target_os = "linux")]
 mod mount;
-use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mysql_async::{Conn, Opts};
+#[cfg(target_os = "linux")]
+use oceanfs::lifecycle::{self, Guard};
 use oceanfs::{
     Source,
     catalog::{self, Workspace},
@@ -51,6 +55,11 @@ enum Command {
     Unmount { mountpoint: PathBuf },
     /// Remove an unmounted workspace.
     Drop { workspace: Workspace },
+    /// List unpublished volumes or reclaim one by its exact physical ID.
+    #[cfg(target_os = "linux")]
+    Recover {
+        volume: Option<oceanfs::volume::Volume>,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -88,7 +97,7 @@ async fn run(command: Command) -> Result<()> {
         }
         Command::List => {
             #[cfg(target_os = "linux")]
-            let mounts = mount::active()?;
+            let mounts = oceanfs::mountinfo::active()?;
             #[cfg(not(target_os = "linux"))]
             let mounts = std::collections::HashMap::<oceanfs::volume::Volume, PathBuf>::new();
             let rows: Vec<_> = catalog::published(&mut connect().await?)
@@ -118,7 +127,35 @@ async fn run(command: Command) -> Result<()> {
         Command::Unmount { mountpoint } => mount::stop(&mountpoint)?,
         #[cfg(not(target_os = "linux"))]
         Command::Mount { .. } | Command::Unmount { .. } => bail!("mounts require Linux"),
-        Command::Drop { .. } => bail!("drop is not implemented yet"),
+        #[cfg(not(target_os = "linux"))]
+        Command::Drop { .. } => bail!("drop requires Linux mount information"),
+        #[cfg(target_os = "linux")]
+        Command::Drop { workspace } => {
+            let mut db = connect().await?;
+            let guard = Guard::resolve(&mut db, &workspace).await?;
+            guard
+                .retire(&mut db, Some(&workspace))
+                .await
+                .with_context(|| format!("dropping {}", guard.volume().database()))?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::Recover { volume } => {
+            let mut db = connect().await?;
+            if let Some(volume) = volume {
+                Guard::lock(volume)?
+                    .retire(&mut db, None)
+                    .await
+                    .with_context(|| format!("recovering {}", volume.database()))?;
+            } else {
+                let rows: Vec<_> = lifecycle::candidates(&mut db)
+                    .await?
+                    .into_iter()
+                    .map(|(volume, retired)| json!({"volume":volume.database(),"retired":retired}))
+                    .collect();
+                serde_json::to_writer(std::io::stdout().lock(), &rows)?;
+                println!();
+            }
+        }
     }
     Ok(())
 }

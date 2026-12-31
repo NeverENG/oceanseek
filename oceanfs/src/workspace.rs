@@ -29,7 +29,13 @@ pub async fn create(db: &mut Conn, target: &Workspace, source: Source<'_>) -> Re
         target.as_str()
     );
     let volume = Volume(rand::random());
-    catalog::register(db, volume).await?;
+    #[cfg(target_os = "linux")]
+    let _build = crate::lifecycle::Guard::lock(volume)?;
+    let parent = match source {
+        Source::Branch(volume) => Some(volume),
+        Source::Tree(_) => None,
+    };
+    catalog::register(db, volume, parent).await?;
     let build = async {
         match source {
             Source::Branch(parent) => parent.fork_to(db, volume).await?,

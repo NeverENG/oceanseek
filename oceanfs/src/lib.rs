@@ -14,3 +14,8 @@ pub use workspace::{Source, create};
 mod session;
 #[cfg(target_os = "linux")]
 pub use session::VolumeSession;
+
+#[cfg(target_os = "linux")]
+pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod mountinfo;

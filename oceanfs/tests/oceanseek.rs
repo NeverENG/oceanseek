@@ -396,3 +396,119 @@ fn fork_while_mounted() -> Result<()> {
     ensure!(fs::read(copy)? == snapshot, "child edits did not persist");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux FUSE and a disposable tenant with DROP privileges"]
+async fn lifecycle_recovery() -> Result<()> {
+    use oceanfs::{lifecycle::Guard, volume::Volume};
+    let mut db = connect().await?;
+    let name = format!("recover-{}", rand::random::<u64>());
+    let workspace = name.parse().unwrap();
+    let input = tempfile::tempdir()?;
+    let point = tempfile::tempdir()?;
+    let mount = point.path().to_str().unwrap();
+    fs::write(input.path().join("file"), b"base")?;
+    let import = ["import", input.path().to_str().unwrap(), &name];
+    run(&import)?;
+    let parent = catalog::resolve(&mut db, &workspace).await?.unwrap();
+    let remove = ["drop", &name];
+    let start = ["mount", &name, mount];
+    let guard = Guard::lock(parent)?;
+    assert!(!cli(&start)?.status.success());
+    assert!(!cli(&remove)?.status.success());
+    drop(guard);
+    run(&start)?;
+    let mounted = Cleanup(mount);
+    assert!(!cli(&remove)?.status.success());
+    assert_eq!(fs::read(point.path().join("file"))?, b"base");
+    drop(mounted);
+    assert!(!cli(&["recover", &parent.database()])?.status.success());
+
+    // Model a fork interrupted between registration and publication.
+    let child = Volume(rand::random());
+    let build = Guard::lock(child)?;
+    db.exec_drop(
+        "INSERT INTO oceanfs_catalog.volumes(volume_id,source_id) VALUES(?,?)",
+        (child.0.as_slice(), parent.0.as_slice()),
+    )
+    .await?;
+    child.create(&mut db).await?;
+    let reclaim = ["recover", &child.database()];
+    assert!(!cli(&remove)?.status.success());
+    assert!(!cli(&reclaim)?.status.success());
+    drop(build);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&run(&["recover"])?)?;
+    assert!(rows.contains(&serde_json::json!({"volume":child.database(),"retired":false})));
+    run(&reclaim)?;
+    assert!(!cli(&reclaim)?.status.success());
+
+    // Interrupt retirement before DDL. A reused name must never redirect recovery.
+    db.exec_drop("UPDATE oceanfs_catalog.volumes SET workspace=NULL,retired_at=CURRENT_TIMESTAMP(6) WHERE volume_id=?",
+        (parent.0.as_slice(),)).await?;
+    assert!(!catalog::publish(&mut db, parent, &workspace).await?);
+    run(&import)?;
+    let current = catalog::resolve(&mut db, &workspace).await?.unwrap();
+    assert_ne!(parent, current);
+    run(&["recover", &parent.database()])?;
+    assert_eq!(catalog::resolve(&mut db, &workspace).await?, Some(current));
+    let (a, b) = std::thread::scope(|s| {
+        let first = s.spawn(|| cli(&remove));
+        let second = cli(&remove);
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(a?.status.success(), b?.status.success());
+    for volume in [child, parent, current] {
+        let count: Option<u64> = db
+            .exec_first(
+                "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name=?",
+                (volume.database(),),
+            )
+            .await?;
+        assert_eq!(count, Some(0));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux FUSE, native database forks and DROP privileges"]
+async fn branch_lifecycle() -> Result<()> {
+    let mut db = connect().await?;
+    let base = format!("life-{}", rand::random::<u64>());
+    let trial = format!("{base}-trial");
+    let name = trial.parse().unwrap();
+    let input = tempfile::tempdir()?;
+    let work = tempfile::tempdir()?;
+    let trial_dir = tempfile::tempdir()?;
+    let a = work.path().to_str().unwrap();
+    let b = trial_dir.path().to_str().unwrap();
+    fs::write(input.path().join("value"), b"old")?;
+    run(&["import", input.path().to_str().unwrap(), &base])?;
+    run(&["mount", &base, a])?;
+    let parent = Cleanup(a);
+    let fork = ["fork", &base, &trial];
+    run(&fork)?;
+    let original = catalog::resolve(&mut db, &name).await?.unwrap();
+    fs::write(work.path().join("value"), b"new")?;
+    run(&["mount", &trial, b])?;
+    let branch = Cleanup(b);
+    assert_eq!(fs::read(trial_dir.path().join("value"))?, b"old");
+    fs::write(trial_dir.path().join("private"), b"child")?;
+    drop(branch);
+    assert_eq!(catalog::resolve(&mut db, &name).await?, Some(original));
+    run(&["drop", &trial])?;
+    assert!(catalog::resolve(&mut db, &name).await?.is_none());
+    run(&fork)?;
+    let replacement = catalog::resolve(&mut db, &name).await?.unwrap();
+    assert_ne!(original, replacement);
+    drop(parent);
+    run(&["drop", &base])?;
+    run(&["mount", &trial, b])?;
+    let branch = Cleanup(b);
+    assert_eq!(fs::read(trial_dir.path().join("value"))?, b"new");
+    assert!(!trial_dir.path().join("private").try_exists()?);
+    drop(branch);
+    run(&["drop", &trial])?;
+    Ok(())
+}

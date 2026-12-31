@@ -6,89 +6,19 @@ use mysql_async::{OptsBuilder, Pool, PoolConstraints};
 use nix::{errno::Errno, mount::umount, unistd::setsid};
 use oceanfs::{
     VolumeSession,
-    catalog::{self, Workspace},
+    catalog::Workspace,
     fuse::OceanFs,
-    volume::Volume,
+    lifecycle::Guard,
+    mountinfo::{PREFIX, mounts},
 };
 use std::{
-    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Write},
-    os::{
-        linux::net::SocketAddrExt,
-        unix::{
-            ffi::OsStrExt,
-            net::{SocketAddr, UnixListener},
-        },
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-const PREFIX: &str = "oceanfs-";
 const WORKERS: usize = 4;
-
-// mountinfo escapes whitespace and backslash even in non-UTF-8 paths.
-fn decode(raw: &[u8]) -> PathBuf {
-    let mut path = Vec::with_capacity(raw.len());
-    let mut bytes = raw;
-    while !bytes.is_empty() {
-        if let [
-            b'\\',
-            a @ b'0'..=b'3',
-            b @ b'0'..=b'7',
-            c @ b'0'..=b'7',
-            rest @ ..,
-        ] = bytes
-        {
-            path.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
-            bytes = rest;
-        } else {
-            path.push(bytes[0]);
-            bytes = &bytes[1..];
-        }
-    }
-    OsStr::from_bytes(&path).into()
-}
-
-fn parse(line: &[u8]) -> Option<(PathBuf, Option<Volume>)> {
-    let mut fields = line.split(|b| *b == b' ');
-    let path = decode(fields.nth(4)?);
-    fields.find(|field| *field == b"-")?;
-    let kind = fields.next()?;
-    let source = fields.next()?;
-    let volume = (|| {
-        if !matches!(kind, b"fuse" | b"fuse.oceanfs") {
-            return None;
-        }
-        let hex = source
-            .strip_prefix(PREFIX.as_bytes())?
-            .strip_prefix(b"ofs_v_")?;
-        if hex.len() != 32 {
-            return None;
-        }
-        Some(Volume(
-            u128::from_str_radix(std::str::from_utf8(hex).ok()?, 16)
-                .ok()?
-                .to_be_bytes(),
-        ))
-    })();
-    Some((path, volume))
-}
-
-fn mounts() -> Result<Vec<(PathBuf, Option<Volume>)>> {
-    Ok(fs::read("/proc/self/mountinfo")?
-        .split(|b| *b == b'\n')
-        .filter_map(parse)
-        .collect())
-}
-
-pub fn active() -> Result<std::collections::HashMap<Volume, PathBuf>> {
-    Ok(mounts()?
-        .into_iter()
-        .filter_map(|(path, volume)| Some((volume?, path)))
-        .collect())
-}
 
 pub fn start(name: &Workspace, path: &Path, read_only: bool) -> Result<()> {
     let path = path.canonicalize().context("resolve mountpoint")?;
@@ -135,12 +65,9 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
         .with_inactive_connection_ttl(std::time::Duration::from_secs(30))
         .with_constraints(PoolConstraints::new(1, WORKERS).unwrap());
     let pool = Pool::new(OptsBuilder::from_opts(opts).pool_opts(pool_opts));
-    let volume = catalog::resolve(&mut pool.get_conn().await?, &name)
-        .await?
-        .with_context(|| format!("unknown workspace: {}", name.as_str()))?;
+    let guard = Guard::resolve(&mut pool.get_conn().await?, &name).await?;
+    let volume = guard.volume();
     let source = format!("{PREFIX}{}", volume.database());
-    let guard = UnixListener::bind_addr(&SocketAddr::from_abstract_name(source.as_bytes())?)
-        .context("workspace is already mounting")?;
     let dir = fs::File::open(&path)?;
     dir.try_lock().context("mountpoint is busy")?;
     for (mounted, id) in mounts()? {
@@ -180,13 +107,26 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
 }
 
 pub fn stop(path: &Path) -> Result<()> {
-    let path = path.canonicalize()?;
-    let table = mounts()?;
-    let mut found = table.iter().filter(|(p, _)| *p == path);
-    ensure!(
-        matches!(found.next(), Some((_, Some(_)))) && found.next().is_none(),
-        "expected an OceanFS mount without stacked mounts"
-    );
+    // A disconnected FUSE root may reject stat. Resolve its parent first.
+    let path = std::path::absolute(path)?;
+    let path = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent.canonicalize()?.join(name),
+        _ => path,
+    };
+    let path = path.canonicalize().unwrap_or(path);
+    let mounted = || -> Result<_> {
+        let table = mounts()?;
+        let mut found = table.into_iter().filter(|(p, _)| *p == path);
+        let volume = found
+            .next()
+            .and_then(|(_, v)| v)
+            .context("expected an OceanFS mount")?;
+        ensure!(found.next().is_none(), "stacked mounts");
+        Ok(volume)
+    };
+    let volume = mounted()?;
+    let _guard = Guard::lock(volume)?;
+    ensure!(mounted()? == volume, "mount changed");
     match umount(&path) {
         Ok(()) => Ok(()),
         Err(Errno::EPERM) => {
@@ -198,22 +138,5 @@ pub fn stop(path: &Path) -> Result<()> {
             Ok(())
         }
         Err(e) => Err(e.into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn match_only_oceanfs_and_decode_mountpoint() {
-        let line = br"9 1 0:1 / /a\040b\134c ro shared:1 - fuse.oceanfs oceanfs-ofs_v_01010101010101010101010101010101 ro";
-        assert_eq!(
-            parse(line),
-            Some((PathBuf::from(r"/a b\c"), Some(Volume([1; 16]))))
-        );
-        assert_eq!(
-            parse(b"1 2 0:1 / /mnt ro - fuse.sshfs host ro").unwrap().1,
-            None
-        );
     }
 }

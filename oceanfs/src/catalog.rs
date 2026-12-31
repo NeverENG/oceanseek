@@ -1,5 +1,5 @@
 use crate::volume::Volume;
-use mysql_async::{Result, prelude::Queryable};
+use mysql_async::{Conn, Result, TxOpts, prelude::Queryable};
 use std::str::FromStr;
 
 /// Logical name, bound as a value in SQL. Physical names come only from Volume.
@@ -30,19 +30,39 @@ pub async fn initialize(db: &mut impl Queryable) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS oceanfs_catalog.volumes (
         volume_id BINARY(16) PRIMARY KEY,
         workspace VARBINARY(255) UNIQUE,
+        source_id BINARY(16) NULL,
+        retired_at TIMESTAMP(6) NULL DEFAULT NULL,
         created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
     )",
     )
     .await
 }
 
-/// Register before issuing DDL. An unpublished row alone never authorizes deletion.
-pub async fn register(db: &mut impl Queryable, volume: Volume) -> Result<()> {
-    db.exec_drop(
-        "INSERT INTO oceanfs_catalog.volumes (volume_id) VALUES (?)",
-        (volume.0.as_slice(),),
-    )
-    .await
+/// A fork holds a durable reference across DDL. Serialize only the pin
+/// against retirement, never the snapshot operation or data-plane writes.
+pub(crate) async fn register(
+    db: &mut Conn,
+    volume: Volume,
+    source: Option<Volume>,
+) -> anyhow::Result<()> {
+    let insert = "INSERT INTO oceanfs_catalog.volumes (volume_id,source_id) VALUES (?,?)";
+    let id = volume.0.as_slice();
+    if let Some(parent) = source {
+        let mut tx = db.start_transaction(TxOpts::default()).await?;
+        let row: Option<u8> = tx
+            .exec_first(
+                "SELECT 1 FROM oceanfs_catalog.volumes
+             WHERE volume_id=? AND workspace IS NOT NULL FOR UPDATE",
+                (parent.0.as_slice(),),
+            )
+            .await?;
+        anyhow::ensure!(row.is_some(), "source workspace retired");
+        tx.exec_drop(insert, (id, parent.0.as_slice())).await?;
+        tx.commit().await?;
+    } else {
+        db.exec_drop(insert, (id, None::<Vec<u8>>)).await?;
+    }
+    Ok(())
 }
 
 pub async fn resolve(db: &mut impl Queryable, name: &Workspace) -> Result<Option<Volume>> {
@@ -60,8 +80,8 @@ pub async fn resolve(db: &mut impl Queryable, name: &Workspace) -> Result<Option
 pub async fn publish(db: &mut impl Queryable, volume: Volume, name: &Workspace) -> Result<bool> {
     let result = db
         .exec_iter(
-            "UPDATE oceanfs_catalog.volumes SET workspace = ?
-         WHERE volume_id = ? AND workspace IS NULL",
+            "UPDATE oceanfs_catalog.volumes SET workspace = ?, source_id=NULL
+         WHERE volume_id = ? AND workspace IS NULL AND retired_at IS NULL",
             (name.as_str(), volume.0.as_slice()),
         )
         .await?;
