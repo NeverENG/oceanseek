@@ -4,6 +4,7 @@ pub mod directory;
 #[cfg(target_os = "linux")]
 pub mod fuse;
 mod import;
+pub mod read;
 pub mod volume;
 mod workspace;
 

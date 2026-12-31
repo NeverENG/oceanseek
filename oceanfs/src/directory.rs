@@ -1,10 +1,14 @@
-//! Forward scans for one open directory. The caller owns FUSE offsets and
-//! must discard the window on rewind, explicit seek or a conflicting mutation.
+//! Bounded keyset scan for an immutable directory. Linux can resume inside
+//! the last reply when getdents() consumed only a prefix of its records.
 use crate::volume::Volume;
 use mysql_async::{Result, prelude::Queryable};
-use std::collections::VecDeque;
 
 const BATCH: usize = 512;
+
+// Stable values stored in entries.kind, independent of the host dirent ABI.
+pub(crate) const REGULAR: u8 = 1;
+pub(crate) const DIRECTORY: u8 = 2;
+pub(crate) const SYMLINK: u8 = 3;
 
 #[derive(Debug, PartialEq)]
 pub struct Attributes {
@@ -25,8 +29,8 @@ pub struct Entry {
 pub struct Directory {
     volume: Volume,
     parent: u64,
-    after: Vec<u8>,
-    rows: VecDeque<Entry>,
+    start: u64,
+    rows: Vec<Entry>,
     eof: bool,
 }
 
@@ -35,62 +39,86 @@ impl Directory {
         Self {
             volume,
             parent,
-            after: Vec::new(),
-            rows: VecDeque::new(),
+            start: 0,
+            rows: Vec::new(),
             eof: false,
         }
     }
 
-    fn needs_batch(&self, plus: bool) -> bool {
-        match self.rows.front() {
-            Some(row) => plus && row.attributes.is_none(),
-            None => !self.eof,
+    fn index(&self, offset: u64) -> Option<usize> {
+        let index = offset.checked_sub(self.start)?;
+        (index <= self.rows.len() as u64).then_some(index as usize)
+    }
+
+    /// Answer a kernel page from the current batch without checking out a connection.
+    pub fn cached(&self, offset: u64, plus: bool) -> Option<&[Entry]> {
+        let i = self.index(offset)?;
+        match self.rows.get(i) {
+            Some(row) if !plus || row.attributes.is_some() => Some(&self.rows[i..]),
+            None if self.eof => Some(&[]),
+            _ => None,
         }
     }
 
-    /// Peek until the kernel reply buffer accepts this entry. A plain-to-plus
-    /// switch re-reads only the unconsumed suffix, starting at the last ACK.
-    pub async fn peek(&mut self, db: &mut impl Queryable, plus: bool) -> Result<Option<&Entry>> {
-        if self.needs_batch(plus) {
-            let sql = scan_sql(self.volume, plus);
-            let params = (self.parent, self.after.as_slice());
-            let rows: Vec<Entry> = if plus {
-                db.exec_map(
-                    sql,
-                    params,
-                    |(name, file_id, kind, mode, size, mtime_ns, ctime_ns)| Entry {
-                        name,
-                        file_id,
-                        kind,
-                        attributes: Some(Attributes {
-                            mode,
-                            size,
-                            mtime_ns,
-                            ctime_ns,
-                        }),
-                    },
-                )
-                .await?
-            } else {
-                db.exec_map(sql, params, |(name, file_id, kind)| Entry {
+    /// The cookie supplied by Linux is authoritative. Keep the whole current
+    /// window for replays, even after a reply buffer has accepted a record.
+    pub async fn page(
+        &mut self,
+        db: &mut impl Queryable,
+        offset: u64,
+        plus: bool,
+    ) -> Result<&[Entry]> {
+        if self.cached(offset, plus).is_some() {
+            return Ok(&self.rows[(offset - self.start) as usize..]);
+        }
+        let after = match self.index(offset) {
+            Some(i) if i > 0 => self.rows[i - 1].name.clone(),
+            _ if offset == 0 => Vec::new(),
+            // Only a seek outside the window needs an ordinal lookup.
+            _ => {
+                let sql = format!(
+                    "SELECT name FROM {}.entries WHERE parent_id=?
+                    ORDER BY name LIMIT 1 OFFSET ?",
+                    self.volume.database()
+                );
+                let Some(name) = db.exec_first(sql, (self.parent, offset - 1)).await? else {
+                    return Ok(&[]);
+                };
+                name
+            }
+        };
+        let sql = scan_sql(self.volume, plus);
+        let params = (self.parent, after);
+        let rows: Vec<Entry> = if plus {
+            db.exec_map(
+                sql,
+                params,
+                |(name, file_id, kind, mode, size, mtime_ns, ctime_ns)| Entry {
                     name,
                     file_id,
                     kind,
-                    attributes: None,
-                })
-                .await?
-            };
-            self.eof = rows.len() < BATCH;
-            self.rows = rows.into();
-        }
-        Ok(self.rows.front())
-    }
-
-    /// Call only after ReplyDirectory[Plus]::add returned false.
-    pub fn consume(&mut self) {
-        if let Some(entry) = self.rows.pop_front() {
-            self.after = entry.name;
-        }
+                    attributes: Some(Attributes {
+                        mode,
+                        size,
+                        mtime_ns,
+                        ctime_ns,
+                    }),
+                },
+            )
+            .await?
+        } else {
+            db.exec_map(sql, params, |(name, file_id, kind)| Entry {
+                name,
+                file_id,
+                kind,
+                attributes: None,
+            })
+            .await?
+        };
+        self.eof = rows.len() < BATCH;
+        self.start = offset;
+        self.rows = rows;
+        Ok(&self.rows)
     }
 }
 
@@ -125,25 +153,23 @@ mod tests {
     }
 
     #[test]
-    fn mode_changes_resume_from_the_last_accepted_binary_name() {
+    fn cookies_cover_replays_and_the_next_batch_boundary() {
         let mut dir = Directory::new(Volume([1; 16]), 1);
-        assert!(dir.needs_batch(false));
-        for byte in [0x80, 0xff] {
-            dir.rows.push_back(Entry {
-                name: vec![byte],
-                file_id: 2,
-                kind: 1,
-                attributes: None,
-            });
-        }
+        dir.start = 512;
+        dir.rows.push(Entry {
+            name: vec![0xff],
+            file_id: 2,
+            kind: 1,
+            attributes: None,
+        });
+        assert_eq!(dir.index(0), None);
+        assert_eq!(dir.index(512), Some(0));
+        assert_eq!(dir.index(513), Some(1));
+        assert!(dir.cached(512, true).is_none());
+        assert_eq!(dir.cached(512, false).unwrap()[0].name, [0xff]);
+        assert!(dir.cached(513, false).is_none());
         dir.eof = true;
-        assert!(!dir.needs_batch(false));
-        assert!(dir.after.is_empty());
-        dir.consume();
-        assert!(dir.needs_batch(true));
-        assert_eq!(dir.after, [0x80]);
-        assert_eq!(dir.rows.front().unwrap().name, [0xff]);
-        dir.consume();
-        assert!(!dir.needs_batch(true));
+        assert_eq!(dir.cached(513, true), Some([].as_slice()));
+        assert_eq!(dir.index(u64::MAX), None);
     }
 }

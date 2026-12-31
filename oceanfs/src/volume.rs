@@ -1,7 +1,7 @@
 use mysql_async::{Result, prelude::Queryable};
 
 /// Opaque, never reused. The control plane allocates IDs before registration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Volume(pub [u8; 16]);
 
 pub const ROOT: u64 = 1;

@@ -1,6 +1,9 @@
 //! Import a read-only Unix tree into an unpublished volume. Each statement
 //! may commit independently: a partial tree has no workspace name.
-use crate::volume::{ROOT, Volume};
+use crate::{
+    directory::{DIRECTORY, REGULAR, SYMLINK},
+    volume::{ROOT, Volume},
+};
 use anyhow::{Context, Result, bail, ensure};
 use mysql_async::{Conn, Value, prelude::Queryable};
 use std::{
@@ -10,9 +13,6 @@ use std::{
     path::Path,
 };
 
-const REGULAR: u8 = 1;
-const DIRECTORY: u8 = 2;
-const SYMLINK: u8 = 3;
 const MAX_ROWS: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
 

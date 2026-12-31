@@ -71,11 +71,12 @@ pub async fn publish(db: &mut impl Queryable, volume: Volume, name: &Workspace) 
 }
 
 /// A new tenant has no catalog until the first import. Listing is read-only.
-pub async fn names(db: &mut impl Queryable) -> Result<Vec<String>> {
+pub async fn published(db: &mut impl Queryable) -> Result<Vec<(String, Volume)>> {
     match db
-        .query(
-            "SELECT workspace FROM oceanfs_catalog.volumes
+        .query_map(
+            "SELECT workspace,volume_id FROM oceanfs_catalog.volumes
                     WHERE workspace IS NOT NULL ORDER BY workspace",
+            |(name, id)| (name, Volume(id)),
         )
         .await
     {

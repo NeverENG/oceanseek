@@ -51,24 +51,39 @@ async fn import_and_list() -> Result<()> {
     let volume = catalog::resolve(&mut db, &name.parse().unwrap())
         .await?
         .unwrap();
+    // A missing name inside a prefetched range must not alias the next sibling.
+    assert!(
+        volume
+            .lookup(&mut db, ROOT, b"binars", true)
+            .await?
+            .is_none()
+    );
+    let (hit, siblings) = volume
+        .lookup(&mut db, ROOT, b"binary", true)
+        .await?
+        .unwrap();
+    assert_eq!(siblings.len(), 63);
+    assert_eq!(volume.read(&mut db, hit.id, 1, 10).await?, Some(vec![255]));
+    assert_eq!(volume.read(&mut db, hit.id, 2, 10).await?, Some(vec![]));
     let mut dir = Directory::new(volume, ROOT);
-    let first = dir.peek(&mut db, false).await?.unwrap();
+    let first = &dir.page(&mut db, 0, false).await?[0];
     assert_eq!(first.name, b"binary");
     assert!(first.attributes.is_none());
-    dir.consume();
-    let next = dir.peek(&mut db, true).await?.unwrap();
-    assert_eq!(next.name, b"empty");
-    assert_eq!(next.attributes.as_ref().unwrap().mode & 0o170000, 0o040000);
-    dir.consume();
-    assert_eq!(dir.peek(&mut db, true).await?.unwrap().name, b"link");
-    dir.consume();
+    let plus = dir.page(&mut db, 1, true).await?;
+    assert_eq!(plus[0].name, b"empty");
+    assert_eq!(
+        plus[0].attributes.as_ref().unwrap().mode & 0o170000,
+        0o040000
+    );
+    assert_eq!(plus[1].name, b"link");
     for i in 0..520 {
-        let entry = dir.peek(&mut db, true).await?.unwrap();
+        let entry = &dir.page(&mut db, i + 3, true).await?[0];
         assert_eq!(entry.name, format!("z{i:03}").as_bytes());
         assert_eq!(entry.attributes.as_ref().unwrap().size, 0);
-        dir.consume();
     }
-    assert!(dir.peek(&mut db, true).await?.is_none());
+    assert!(dir.page(&mut db, 523, true).await?.is_empty());
+    assert_eq!(dir.page(&mut db, 13, false).await?[0].name, b"z010");
+    assert_eq!(dir.page(&mut db, 0, true).await?[0].name, b"binary");
     let rows: Vec<Option<Vec<u8>>> = db
         .query(format!(
             "SELECT content FROM {}.files ORDER BY id LIMIT 5",
@@ -135,5 +150,67 @@ async fn stream_and_fork() -> Result<()> {
         snapshot.as_ref() == Some(&bytes),
         "fork did not preserve binary content"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
+fn read_only_mount() -> Result<()> {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::FileExt},
+    };
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("input");
+    let mount = temp.path().join("read only");
+    let point = mount.to_str().unwrap();
+    let name = format!("read-{}", rand::random::<u64>());
+    fs::create_dir(&mount)?;
+    fs::create_dir_all(input.join("sub"))?;
+    let raw = OsStr::from_bytes(b"non-utf8-\xff");
+    let bytes: Vec<u8> = (0..=255).cycle().take(513 * 1024 + 7).collect();
+    fs::write(input.join(raw), &bytes)?;
+    symlink(raw, input.join("link"))?;
+    for i in 0..801 {
+        fs::write(input.join("sub").join(i.to_string()), [])?;
+    }
+    run(&["import", input.to_str().unwrap(), &name])?;
+    fs::remove_dir_all(&input)?;
+    run(&["mount", &name, point])?;
+    struct Cleanup<'a>(&'a str);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = cli(&["unmount", self.0]);
+        }
+    }
+    let guard = Cleanup(point);
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&run(&["list"])?)?;
+    assert!(list.contains(&serde_json::json!({"name":name, "mounted":true, "mountpoint":point})));
+    assert!(!cli(&["mount", &name, point])?.status.success());
+    for _ in 0..2 {
+        assert_eq!(
+            fs::read_link(mount.join("link"))?,
+            std::path::Path::new(raw)
+        );
+        ensure!(fs::read(mount.join("link"))? == bytes, "binary mismatch");
+        let names = fs::read_dir(mount.join("sub"))?
+            .map(|child| Ok(child?.file_name()))
+            .collect::<std::io::Result<std::collections::HashSet<_>>>()?;
+        assert_eq!(names.len(), 801);
+        assert!(names.contains(OsStr::new("800")));
+        assert!(!mount.join("missing").try_exists()?);
+    }
+    let file = fs::File::open(mount.join(raw))?;
+    let mut tail = [0; 16];
+    assert_eq!(file.read_at(&mut tail, bytes.len() as u64 - 7)?, 7);
+    assert_eq!(&tail[..7], &bytes[bytes.len() - 7..]);
+    assert!(fs::write(mount.join("new"), []).is_err());
+    assert!(!cli(&["unmount", point])?.status.success());
+    drop(file);
+    drop(guard);
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&run(&["list"])?)?;
+    assert!(list.contains(&serde_json::json!({"name":name, "mounted":false, "mountpoint":null})));
+    assert!(fs::read_dir(&mount)?.next().is_none());
     Ok(())
 }

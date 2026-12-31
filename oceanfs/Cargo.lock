@@ -786,6 +786,7 @@ dependencies = [
  "clap",
  "fuser",
  "mysql_async",
+ "nix",
  "rand",
  "serde_json",
  "tempfile",

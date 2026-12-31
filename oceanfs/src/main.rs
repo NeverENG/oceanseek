@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod mount;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mysql_async::{Conn, Opts};
@@ -23,8 +25,14 @@ enum Command {
         input: PathBuf,
         workspace: Workspace,
     },
-    /// Mount a workspace on Linux.
+    /// Mount a workspace read-only on Linux.
     Mount {
+        workspace: Workspace,
+        mountpoint: PathBuf,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Serve {
         workspace: Workspace,
         mountpoint: PathBuf,
     },
@@ -52,11 +60,14 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn connect() -> Result<Conn> {
+fn options() -> Result<Opts> {
     let url =
         std::env::var("OCEANFS_URL").context("set OCEANFS_URL to the OceanSeek MySQL endpoint")?;
-    let opts = Opts::from_url(&url).map_err(|_| anyhow::anyhow!("invalid OCEANFS_URL"))?;
-    Ok(Conn::new(opts).await?)
+    Opts::from_url(&url).map_err(|_| anyhow::anyhow!("invalid OCEANFS_URL"))
+}
+
+async fn connect() -> Result<Conn> {
+    Ok(Conn::new(options()?).await?)
 }
 
 async fn run(command: Command) -> Result<()> {
@@ -72,19 +83,36 @@ async fn run(command: Command) -> Result<()> {
             create(&mut db, &target, Source::Branch(parent)).await?;
         }
         Command::List => {
-            // This CLI cannot create a mount yet. Join session state here when
-            // the mount service lands.
-            let rows: Vec<_> = catalog::names(&mut connect().await?)
+            #[cfg(target_os = "linux")]
+            let mounts = mount::active()?;
+            #[cfg(not(target_os = "linux"))]
+            let mounts = std::collections::HashMap::<oceanfs::volume::Volume, PathBuf>::new();
+            let rows: Vec<_> = catalog::published(&mut connect().await?)
                 .await?
                 .into_iter()
-                .map(|name| json!({"name": name, "mounted": false, "mountpoint": null}))
+                .map(|(name, volume)| {
+                    let point = mounts.get(&volume);
+                    json!({"name": name, "mounted": point.is_some(), "mountpoint": point})
+                })
                 .collect();
             serde_json::to_writer(std::io::stdout().lock(), &rows)?;
             println!();
         }
-        Command::Mount { .. } | Command::Unmount { .. } | Command::Drop { .. } => {
-            bail!("mount, unmount and drop are not implemented yet")
-        }
+        #[cfg(target_os = "linux")]
+        Command::Mount {
+            workspace,
+            mountpoint,
+        } => mount::start(&workspace, &mountpoint)?,
+        #[cfg(target_os = "linux")]
+        Command::Serve {
+            workspace,
+            mountpoint,
+        } => mount::serve(workspace, mountpoint).await?,
+        #[cfg(target_os = "linux")]
+        Command::Unmount { mountpoint } => mount::stop(&mountpoint)?,
+        #[cfg(not(target_os = "linux"))]
+        Command::Mount { .. } | Command::Unmount { .. } => bail!("mounts require Linux"),
+        Command::Drop { .. } => bail!("drop is not implemented yet"),
     }
     Ok(())
 }
