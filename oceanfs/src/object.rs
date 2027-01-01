@@ -2,7 +2,7 @@
 //! Renaming it never changes that ID. Only explicit reads fetch content.
 #[cfg(target_os = "linux")]
 mod edit;
-use crate::volume::Volume;
+use crate::{layer::View, volume::Volume};
 #[cfg(target_os = "linux")]
 pub(crate) use edit::{Edit, Mtime};
 use mysql_async::{Result, prelude::Queryable};
@@ -50,13 +50,13 @@ impl From<(u64, u16, u64, i64, i64)> for Metadata {
 /// The session owns live references. IDs may be reused after a remount.
 #[derive(Clone, Copy)]
 pub struct Object {
-    volume: Volume,
+    view: View,
     id: u64,
 }
 
 impl Volume {
     pub fn object(self, id: u64) -> Object {
-        Object { volume: self, id }
+        View::native(self).object(id)
     }
 
     #[cfg(target_os = "linux")]
@@ -76,6 +76,12 @@ impl Volume {
             !version.contains("MariaDB"),
         ))
     }
+}
+
+impl View {
+    pub fn object(self, id: u64) -> Object {
+        Object { view: self, id }
+    }
 
     /// Recheck the size in SQL in case a sibling grew after enumeration.
     #[cfg(target_os = "linux")]
@@ -86,9 +92,9 @@ impl Volume {
     ) -> Result<Vec<(u64, Vec<u8>)>> {
         let keys = vec!["?"; ids.len()].join(",");
         let sql = format!(
-            "SELECT id,content FROM {}.files WHERE id IN ({keys})
+            "SELECT id,content FROM {} f WHERE id IN ({keys})
              AND size <= {SMALL_FILE} AND content IS NOT NULL",
-            self.database()
+            self.files()
         );
         db.exec(sql, ids).await
     }
@@ -98,8 +104,8 @@ impl Object {
     pub async fn stat(self, db: &mut impl Queryable) -> Result<Option<Metadata>> {
         let id = self.id;
         let sql = format!(
-            "SELECT mode,size,mtime_ns,ctime_ns FROM {}.files WHERE id=?",
-            self.volume.database()
+            "SELECT mode,size,mtime_ns,ctime_ns FROM {} f WHERE id=?",
+            self.view.attributes()
         );
         let row: Option<AttributeRow> = db.exec_first(sql, (id,)).await?;
         Ok(row.map(|attr| Metadata {
@@ -119,8 +125,8 @@ impl Object {
             return Ok(Some(Vec::new()));
         }
         let sql = format!(
-            "SELECT SUBSTR(content,?,?) FROM {}.files WHERE id=? AND content IS NOT NULL",
-            self.volume.database()
+            "SELECT SUBSTR(content,?,?) FROM {} f WHERE id=? AND content IS NOT NULL",
+            self.view.files()
         );
         db.exec_first(sql, (offset + 1, size, self.id)).await
     }

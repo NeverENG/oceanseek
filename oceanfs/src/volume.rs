@@ -25,27 +25,39 @@ impl Volume {
 
     /// DDL is not atomic with catalog publication. Leave failures unpublished.
     pub async fn create(self, db: &mut impl Queryable) -> Result<()> {
+        self.create_tables(db, false).await
+    }
+
+    pub(crate) async fn create_tables(self, db: &mut impl Queryable, layered: bool) -> Result<()> {
+        let (column, prefix) = if layered {
+            ("layer_id BIGINT UNSIGNED NOT NULL DEFAULT 0,", "layer_id,")
+        } else {
+            ("", "")
+        };
         let name = self.database();
         db.query_drop(format!("CREATE DATABASE {name}")).await?;
         db.query_drop(format!(
             "CREATE TABLE {name}.entries (
+            {column}
             parent_id BIGINT UNSIGNED NOT NULL,
             name VARBINARY(255) NOT NULL,
             file_id BIGINT UNSIGNED NOT NULL,
             kind TINYINT UNSIGNED NOT NULL,
-            PRIMARY KEY (parent_id, name)
+            PRIMARY KEY ({prefix}parent_id, name)
         )"
         ))
         .await?;
         db.query_drop(format!(
             "CREATE TABLE {name}.files (
-            id BIGINT UNSIGNED PRIMARY KEY,
+            {column}
+            id BIGINT UNSIGNED NOT NULL,
             parent_id BIGINT UNSIGNED NULL,
             mode SMALLINT UNSIGNED NOT NULL,
             size BIGINT UNSIGNED NOT NULL,
             mtime_ns BIGINT NOT NULL,
             ctime_ns BIGINT NOT NULL,
-            content LONGBLOB NULL
+            content LONGBLOB NULL,
+            PRIMARY KEY ({prefix}id)
         )"
         ))
         .await
@@ -53,11 +65,21 @@ impl Volume {
 
     /// Fold the orphan probe into the root check so clean forks need no
     /// extra round trip. Retry visibility delays only, never DML or DDL.
-    pub(crate) async fn prepare_for_publish(self, db: &mut Conn) -> anyhow::Result<()> {
+    pub(crate) async fn prepare_for_publish(
+        self,
+        db: &mut Conn,
+        layered: bool,
+    ) -> anyhow::Result<()> {
         let name = self.database();
+        let (file, entry) = if layered {
+            ("f.layer_id=0 AND ", "e.layer_id=0 AND ")
+        } else {
+            ("", "")
+        };
         let sql = format!(
-            "SELECT f.mode,e.file_id FROM {name}.files f LEFT JOIN {name}.entries e ON e.parent_id=0
-             WHERE f.id=? AND f.parent_id=f.id LIMIT 1"
+            "SELECT f.mode,e.file_id FROM {name}.files f
+             LEFT JOIN {name}.entries e ON {entry}e.parent_id=0
+             WHERE {file}f.id=? AND f.parent_id=f.id LIMIT 1"
         );
         for attempt in 0..=7 {
             match db
@@ -67,6 +89,7 @@ impl Volume {
                 Ok(Some((mode, detached))) => {
                     anyhow::ensure!(mode & 0o170000 == 0o040000, "invalid root directory");
                     if detached.is_some() {
+                        anyhow::ensure!(!layered, "invalid imported layer with detached objects");
                         self.namespace().reap_detached(db).await?;
                     }
                     return Ok(());

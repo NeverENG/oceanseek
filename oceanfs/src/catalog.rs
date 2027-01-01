@@ -31,6 +31,9 @@ pub(crate) async fn initialize(db: &mut impl Queryable) -> Result<()> {
         volume_id BINARY(16) PRIMARY KEY,
         workspace VARBINARY(255) UNIQUE,
         source_id BINARY(16) NULL,
+        store_id BINARY(16) NULL,
+        shared_layer BIGINT UNSIGNED NULL,
+        head_layer BIGINT UNSIGNED NULL,
         retired_at TIMESTAMP(6) NULL DEFAULT NULL,
         created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
     )",

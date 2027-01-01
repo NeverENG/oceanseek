@@ -111,7 +111,7 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
         MountOption::NoSuid,
     ];
     let (worker, storage) = tokio::time::timeout(io_timeout, async {
-        let worker = guard.prepare_mount(&mut pool.get_conn().await?).await?;
+        let worker = guard.claim_worker().await?;
         // One process owns precisely one FUSE connection. Close all its fds
         // on uncertain commit, leaving a disconnected mount for explicit recovery.
         let storage = VolumeSession::new(volume, pool, read_only, io_timeout, |error| {

@@ -3,6 +3,7 @@ pub mod catalog;
 #[cfg(target_os = "linux")]
 pub mod fuse;
 mod import;
+mod layer;
 pub mod namespace;
 pub mod object;
 pub mod volume;

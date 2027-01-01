@@ -105,18 +105,50 @@ impl Object {
         native_append: bool,
     ) -> Result<Metadata> {
         let id = self.id;
-        let table = format!("{}.files", self.volume.database());
-
-        let row: Option<(u16, u64, i64, i64)> = tx
-            .exec_first(
-                format!("SELECT mode,size,mtime_ns,ctime_ns FROM {table} WHERE id=? FOR UPDATE"),
-                (id,),
+        let table = format!("{}.files", self.view.store.database());
+        let filter = self.view.write_filter();
+        // The binding lock already excludes other layered writers. Plan
+        // from visible attributes so a full replacement never copies a LOB.
+        let sql = if self.view.layered {
+            format!(
+                "SELECT layer_id,mode,size,mtime_ns,ctime_ns FROM {} f WHERE id=?",
+                self.view.attributes()
             )
-            .await?;
-        let mut attr = Attributes::from(row.ok_or(Failure(Errno::ENOENT))?);
+        } else {
+            format!("SELECT 0,mode,size,mtime_ns,ctime_ns FROM {table} WHERE id=? FOR UPDATE")
+        };
+        let (layer, mode, size, mtime, ctime): (u64, u16, u64, i64, i64) = tx
+            .exec_first(sql, (id,))
+            .await?
+            .ok_or(Failure(Errno::ENOENT))?;
+        let mut attr = Attributes::from((mode, size, mtime, ctime));
         let now = nanos(SystemTime::now())?.max(attr.ctime_ns.saturating_add(1));
         let change = edit.plan(&mut attr, now)?;
-        change.apply(tx, &table, id, &attr, native_append).await?;
+        if self.view.layered && layer != self.view.head() {
+            if let Change::Replace(data) = change {
+                tx.exec_drop(
+                    format!(
+                        "INSERT INTO {table} (layer_id,id,mode,size,mtime_ns,ctime_ns,content)
+                             VALUES (?,?,?,?,?,?,?)"
+                    ),
+                    (
+                        self.view.head(),
+                        id,
+                        attr.mode,
+                        attr.size,
+                        attr.mtime_ns,
+                        attr.ctime_ns,
+                        data,
+                    ),
+                )
+                .await?;
+                return Ok(Metadata { id, attr });
+            }
+            self.view.copy_up(tx, id).await?;
+        }
+        change
+            .apply(tx, &table, &filter, id, &attr, native_append)
+            .await?;
         Ok(Metadata { id, attr })
     }
 }
@@ -126,6 +158,7 @@ impl Change<'_> {
         self,
         tx: &mut Transaction<'_>,
         table: &str,
+        filter: &str,
         id: u64,
         attr: &Attributes,
         native_append: bool,
@@ -140,13 +173,13 @@ impl Change<'_> {
             Change::Append { gap, data } if native_append => {
                 if gap != 0 {
                     let sql = format!(
-                        "UPDATE {table} SET content=LOB_WRITEAPPEND(content,?,REPEAT(X'00',?)) WHERE id=?"
+                        "UPDATE {table} SET content=LOB_WRITEAPPEND(content,?,REPEAT(X'00',?)) WHERE {filter}id=?"
                     );
                     tx.exec_drop(sql, (gap, gap, id)).await?;
                 }
                 if !data.is_empty() {
                     let sql = format!(
-                        "UPDATE {table} SET content=LOB_WRITEAPPEND(content,?,?) WHERE id=?"
+                        "UPDATE {table} SET content=LOB_WRITEAPPEND(content,?,?) WHERE {filter}id=?"
                     );
                     tx.exec_drop(sql, (data.len(), data, id)).await?;
                 }
@@ -174,7 +207,9 @@ impl Change<'_> {
             id.into(),
         ]);
         tx.exec_drop(
-            format!("UPDATE {table} SET {content}mode=?,size=?,mtime_ns=?,ctime_ns=? WHERE id=?"),
+            format!(
+                "UPDATE {table} SET {content}mode=?,size=?,mtime_ns=?,ctime_ns=? WHERE {filter}id=?"
+            ),
             params,
         )
         .await?;
@@ -188,7 +223,7 @@ impl Change<'_> {
         {
             let length: Option<Option<u64>> = tx
                 .exec_first(
-                    format!("SELECT OCTET_LENGTH(content) FROM {table} WHERE id=?"),
+                    format!("SELECT OCTET_LENGTH(content) FROM {table} WHERE {filter}id=?"),
                     (id,),
                 )
                 .await?;

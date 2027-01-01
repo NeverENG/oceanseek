@@ -4,6 +4,7 @@
 
 use crate::{
     fs::{Failure, Result},
+    layer::{self, View, Writer},
     namespace::{Change, Directory, Entry, Name, Siblings},
     object::{Edit, Metadata},
     volume::Volume,
@@ -14,7 +15,7 @@ use nix::errno::Errno;
 use std::{
     collections::HashMap,
     sync::{
-        Mutex,
+        Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -38,6 +39,7 @@ pub struct VolumeSession {
     read_only: bool,
     native_append: bool,
     volume: Volume,
+    layers: Option<RwLock<Writer>>,
     pool: Pool,
     runtime: Handle,
     io_timeout: Duration,
@@ -54,12 +56,21 @@ impl VolumeSession {
         io_timeout: Duration,
         commit_failed: fn(Errno) -> !,
     ) -> anyhow::Result<Self> {
+        let mut db = pool.get_conn().await?;
+        let layers = layer::prepare_mount(&mut db, volume).await?;
         let (next_inode, native_append) = if read_only {
             (0, false)
+        } else if layers.is_some() {
+            use mysql_async::prelude::Queryable;
+            let version: String = db
+                .query_first("SELECT VERSION()")
+                .await?
+                .unwrap_or_default();
+            (0, !version.contains("MariaDB"))
         } else {
-            let mut db = pool.get_conn().await?;
             volume.writer_state(&mut db).await?
         };
+        drop(db);
         Ok(Self {
             read_only,
             native_append,
@@ -67,6 +78,7 @@ impl VolumeSession {
             refs: Mutex::default(),
             epoch: AtomicU64::new(0),
             volume,
+            layers: layers.map(Writer::new).map(RwLock::new),
             pool,
             runtime: Handle::current(),
             io_timeout,
@@ -86,8 +98,22 @@ impl VolumeSession {
         self.volume.namespace().directory(id)
     }
 
+    fn view<T, E: Into<Failure>>(
+        &self,
+        run: impl AsyncFnOnce(&mut Conn, View) -> std::result::Result<T, E>,
+    ) -> Result<T> {
+        let current = self.layers.as_ref().map(|v| v.read().unwrap());
+        let view = current
+            .as_ref()
+            .map_or(View::native(self.volume), |writer| writer.view);
+        self.request(async move |db| run(db, view).await)
+    }
+
     pub(crate) fn preview(&self, cursor: &mut Directory) -> Result<()> {
-        self.request(async |db| cursor.preview(db).await)
+        self.view(async |db, v| {
+            cursor.bind(v);
+            cursor.preview(db).await
+        })
     }
 
     pub(crate) fn page<'a>(
@@ -96,34 +122,32 @@ impl VolumeSession {
         offset: u64,
         plus: bool,
     ) -> Result<&'a [Entry]> {
-        self.request(async move |db| cursor.page(db, offset, plus).await)
-    }
-
-    pub(crate) fn probe(&self, parent: u64, name: &[u8], prefetch: bool) -> Result<Siblings> {
-        self.request(async |db| {
-            self.volume
-                .namespace()
-                .probe(db, parent, name, prefetch)
-                .await
+        self.view(async move |db, v| {
+            cursor.bind(v);
+            cursor.page(db, offset, plus).await
         })
     }
 
+    pub(crate) fn probe(&self, parent: u64, name: &[u8], prefetch: bool) -> Result<Siblings> {
+        self.view(async |db, v| v.namespace().probe(db, parent, name, prefetch).await)
+    }
+
     pub(crate) fn read_small(&self, ids: Vec<u64>) -> Result<Vec<(u64, Vec<u8>)>> {
-        self.request(async |db| self.volume.read_small(db, ids).await)
+        self.view(async |db, v| v.read_small(db, ids).await)
     }
 
     pub(crate) fn read(&self, id: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
-        self.request(async |db| self.volume.object(id).read(db, offset, size).await)?
+        self.view(async |db, v| v.object(id).read(db, offset, size).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
     pub(crate) fn stat(&self, id: u64) -> Result<Metadata> {
-        self.request(async |db| self.volume.object(id).stat(db).await)?
+        self.view(async |db, v| v.object(id).stat(db).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
     pub(crate) fn dots(&self, id: u64) -> Result<[Metadata; 2]> {
-        self.request(async |db| self.volume.namespace().dots(db, id).await)?
+        self.view(async |db, v| v.namespace().dots(db, id).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
@@ -162,8 +186,8 @@ impl VolumeSession {
         refs.remove(&id);
         drop(refs);
         if detached {
-            self.transaction(async |tx| {
-                self.volume.namespace().release_detached(tx, id).await?;
+            self.transaction(async |tx, writer| {
+                writer.view.namespace().release_detached(tx, id).await?;
                 Ok(())
             })?;
         }
@@ -171,22 +195,37 @@ impl VolumeSession {
     }
 
     pub(crate) fn edit(&self, id: u64, edit: Edit<'_>) -> Result<Metadata> {
-        let object = self.volume.object(id);
-        self.transaction(async |tx| object.edit(tx, edit, self.native_append).await)
+        self.transaction(async |tx, writer| {
+            writer
+                .view
+                .object(id)
+                .edit(tx, edit, self.native_append)
+                .await
+        })
     }
 
     pub(crate) fn insert(&self, key: Name<'_>, mode: u16, link: Option<&[u8]>) -> Result<Metadata> {
-        let id = self.next_inode.fetch_add(1, Ordering::Relaxed);
-        let namespace = self.volume.namespace();
-        self.transaction(async |tx| namespace.insert(tx, id, key, mode, link).await)
+        self.transaction(async |tx, writer| {
+            let id = if writer.view.layered {
+                writer.allocate(tx).await?
+            } else {
+                self.next_inode.fetch_add(1, Ordering::Relaxed)
+            };
+            writer
+                .view
+                .namespace()
+                .insert(tx, id, key, mode, link)
+                .await
+        })
     }
 
     /// Also handles replacement. Hold the reference lock through commit so a
     /// concurrent RELEASE cannot miss the transition to an unlinked object.
     pub(crate) fn change_name(&self, key: Name<'_>, change: Change<'_>) -> Result<()> {
         let mut refs = self.refs.lock().unwrap();
-        let removed = self.transaction(async |tx| {
-            self.volume
+        let removed = self.transaction(async |tx, writer| {
+            writer
+                .view
                 .namespace()
                 .change(tx, key, change, |id| refs.contains_key(&id))
                 .await
@@ -222,18 +261,35 @@ impl VolumeSession {
 
     fn transaction<T>(
         &self,
-        run: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
+        run: impl AsyncFnOnce(&mut Transaction<'_>, &mut Writer) -> Result<T>,
     ) -> Result<T> {
         if self.read_only {
             return Err(Failure(Errno::EROFS));
         }
+        // Publish a new view to this mount only after COMMIT. Native
+        // workspaces keep their existing concurrent transaction path.
+        let mut current = self.layers.as_ref().map(|v| v.write().unwrap());
         let mut committing = false;
         let result = self.request(async |db| {
             let mut tx = db.start_transaction(TxOpts::default()).await?;
-            match run(&mut tx).await {
+            let mut writer = current
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| Writer::new(View::native(self.volume)));
+            let edit = async {
+                if current.is_some() {
+                    writer.lock(&mut tx, self.volume).await?;
+                }
+                run(&mut tx, &mut writer).await
+            }
+            .await;
+            match edit {
                 Ok(value) => {
                     committing = true;
                     tx.commit().await?;
+                    if let Some(v) = current.as_deref_mut() {
+                        *v = writer;
+                    }
                     Ok(value)
                 }
                 Err(error) => {

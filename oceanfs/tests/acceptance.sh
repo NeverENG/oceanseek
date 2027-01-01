@@ -4,6 +4,7 @@
 set -eu
 : "${OCEANFS_URL:?set OCEANFS_URL to a disposable tenant}"
 ofs=$(realpath "${1:-target/debug/oceanfs}")
+if [ "$#" -gt 0 ]; then shift; fi
 root=$(mktemp -d /tmp/oceanfs.XXXXXXXXXX)
 base=${root##*/}
 branch=$base-trial
@@ -38,7 +39,7 @@ dd if=/dev/urandom bs=1048576 count=3 of=input/large 2>/dev/null
 ln -s src/small input/link
 touch input/zero
 manifest input >gold
-"$ofs" import input "$base"
+"$ofs" import "$@" input "$base"
 mv input original
 "$ofs" mount "$base" work
 record "$base" | grep -F '"mounted":true'

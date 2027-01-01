@@ -14,7 +14,7 @@ python3 tests/benchmark.py target/release/oceanfs
 ```
 
 The script prints JSON lines including the fixture directory and workspace.
-Keep the four volumes for inspection. After testing, unmount any remaining
+Keep the four workspaces for inspection. After testing, unmount any remaining
 mounts and use `drop` on the three generated suffixes and then the base.
 The script never recursively deletes a potentially mounted directory.
 
@@ -55,6 +55,58 @@ and the median was 237.38 ms. After restoring the original settings, import
 took 1.622 s (19.73 MiB/s). The trials took 236.118, 165.662 and 390.223 ms
 (median 236.118 ms). Both passed all comparisons. These runs have different
 cache and background conditions from the empty-tenant run.
+
+## Shared workspace forks
+
+Use the same fixture and validation on both layouts. Set up the catalog as
+described under [upgrades](README.md#upgrading-an-earlier-draft). Leave
+`OCEANFS_SAMPLE` unset. The block inventory for native forks assumes four
+independent databases and cannot measure the layered layout.
+
+```sh
+python3 tests/benchmark.py target/release/oceanfs --layered
+python3 tests/benchmark.py target/release/oceanfs
+```
+
+Two pairs ran in opposite order on a populated disposable OceanSeek 4.6.3.1
+tenant, Linux 6.12.123 arm64, 6 vCPUs, 14 GiB, release build and real FUSE.
+Both layouts used batched import. The test tenant used a 5 s
+`_shared_inc_sstable_upload_interval` for native cleanup. OceanFS does not
+set this parameter. The second pair included explicit layer-zero predicates
+on the import root check and initial ID lookup. No mount or fork code changed
+between pairs. The three samples in each row include CLI, mount, first read
+and byte comparison. All manifests and branch edits passed.
+
+| Pair and order | Layout | Import ms | First readable ms, three forks | Median ms |
+|---|---|---:|---|---:|
+| 1, first | Layered | 2,578.63 | 41.50, 21.61, 23.35 | 23.35 |
+| 1, second | Native | 2,846.94 | 819.69, 407.90, 402.23 | 407.90 |
+| 2, first | Native | 1,724.37 | 196.31, 157.10, 147.73 | 157.10 |
+| 2, second | Layered | 5,096.48 | 28.37, 14.77, 19.65 | 19.65 |
+
+A clean layered fork publishes a binding in one transaction. It avoids native
+fork DDL. Import time varied in both directions. These samples do not establish
+an import improvement, a tail latency bound or a cost for merging modified
+layers. A first partial write can still copy an inherited LOB.
+
+A separate fan-out check imported 520 files of 4 KiB each and forked the
+unmodified workspace 100 times sequentially. At 1, 10 and 100 forks the
+store held 520 entries and 521 objects including the root, all in layer zero.
+At the end there were 101 catalog bindings, one distinct store ID and zero
+shared or private layer IDs. Creating 300 files in the original mount
+produced one private layer and 300 distinct inodes across two ID leases.
+Dropping the original followed by four concurrent cleanup clients left no
+store registration. These are logical row counts. Physical bytes and
+post-compaction write amplification require separate storage measurements.
+
+The release build passed the 10-scenario walkthrough with both
+`--layered` and `--layered --direct`. During a later combined regression
+run the guest kernel reported soft lockups across several CPUs. The guest
+stopped responding. The cause is unresolved. The interrupted run is excluded.
+A fresh disposable guest ran all 15 integration tests serially in 171.88 s,
+including three write/fork races and recovery after killing a mounted worker.
+This is functional coverage under a local workload. A long-running concurrent
+soak remains open.
 
 ## Recursive walks on fresh mounts
 
@@ -314,7 +366,7 @@ a delay between mounts, with the same counts.
 ## Transaction fault injection
 
 On Linux arm64 6.12 and OceanSeek 4.6.3.1, [faults.py](tests/faults.py)
-uses a loopback TCP relay only for the writable mount. Import and the
+uses a loopback TCP relay for the affected operation. Import and the
 verification mount connect directly. Each trial starts with `log` containing
 `base`, caches a missing target name, and opens an append descriptor.
 The test interrupts an append of `A` or a rename, then tries to append `B`
@@ -336,6 +388,24 @@ four new outcomes on both guests. The client cannot infer the result
 of COMMIT from a broken connection. Disconnecting the affected mount
 trades availability for protection against stale kernel offsets and names.
 These disconnect cases do not model tenant failover.
+
+### Uncertain layered fork publication
+
+With `--layered`, two extra trials put the fork CLI behind the relay and
+leave the parent directly connected. The parent opens `log`, appends `A`,
+runs a fork and appends `B` through the same descriptor after the fork
+command reports failure. A fresh child mount verifies the bytes.
+
+| Interrupted step | Target after error | Parent | Child |
+|---|---|---|---|
+| COMMIT never forwarded | Absent, a new fork under that name succeeded after B | `baseAB` | `baseAB` |
+| COMMIT OK discarded | Already published, mounted directly | `baseAB` | `baseA` |
+
+The client sees an error in both cases. The second result checks that a
+mounted parent refreshes its write target after a different process froze
+the old head. Inspect the target binding before deciding how to recover.
+The deliberate second fork in the first trial depends on knowing exactly
+which packet the test relay removed.
 
 ### Small-file batch errors
 

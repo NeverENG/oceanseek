@@ -47,7 +47,7 @@ impl Guard {
 
     // A lazy unmount can hide a live worker from mountinfo. Keep a second
     // binding through the last request without blocking ordinary unmount.
-    async fn claim_worker(&self) -> Result<UnixListener> {
+    pub async fn claim_worker(&self) -> Result<UnixListener> {
         let key = format!("oceanfs-worker-{}", self.volume.database());
         let address = SocketAddr::from_abstract_name(key.as_bytes())?;
         // umount can return just before the last FUSE thread exits. Keep the
@@ -61,14 +61,6 @@ impl Guard {
             }
         }
         UnixListener::bind_addr(&address).context("volume still has a live worker")
-    }
-
-    /// Claim the volume before removing rows inherited from a dead session.
-    /// The caller keeps this binding until the FUSE worker has drained.
-    pub async fn prepare_mount(&self, db: &mut Conn) -> Result<UnixListener> {
-        let worker = self.claim_worker().await?;
-        self.volume.namespace().reap_detached(db).await?;
-        Ok(worker)
     }
 
     /// Only retire a published binding by name, or an unpublished ID by explicit
@@ -121,6 +113,9 @@ impl Guard {
     /// even if another process already retired it.
     pub async fn reclaim(&self, db: &mut Conn, expected: Option<&Workspace>) -> Result<()> {
         self.retire(db, expected).await?;
+        if let Some(view) = crate::layer::lookup(db, self.volume).await? {
+            return crate::layer::reclaim(db, self.volume, view).await;
+        }
         let id = self.volume.0.as_slice();
         db.query_drop(format!(
             "DROP DATABASE IF EXISTS {}",

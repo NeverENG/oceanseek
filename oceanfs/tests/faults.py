@@ -128,7 +128,34 @@ def stalled_reads(relay, mount):
     print(f"four stalled reads {elapsed:.3f}s, all four recovered", flush=True)
 
 
-def check(binary, relay, source, mount, fault):
+def fork_boundary(cli, relay, proxy, mount, name, fault):
+    # Only the fork CLI goes through the relay. Keep the parent's descriptor
+    # open across the uncertain commit and force it to write again.
+    child = name + "-child"
+    cli("mount", name, mount)
+    try:
+        with (mount / "log").open("ab", buffering=0) as log:
+            assert log.write(b"A") == 1
+            relay.fault = fault
+            result = cli("fork", name, child, endpoint=proxy, check=False)
+            assert result.returncode and relay.fault is None
+            assert log.write(b"B") == 1
+        assert (mount / "log").read_bytes() == b"baseAB"
+    finally:
+        cli("unmount", mount)
+    if fault == "commit":
+        # The target name must still be free when COMMIT never reached SQL.
+        cli("fork", name, child)
+    cli("mount", child, mount, "--read-only")
+    try:
+        expected = b"baseA" if fault == "ack" else b"baseAB"
+        assert (mount / "log").read_bytes() == expected
+        print(name, "fork", fault, expected, flush=True)
+    finally:
+        cli("unmount", mount)
+
+
+def check(binary, relay, source, mount, fault, layered):
     url = os.environ["OCEANFS_TEST_URL"]
     parsed = urlsplit(url)
     relay.upstream = (parsed.hostname, parsed.port or 3306)
@@ -143,7 +170,10 @@ def check(binary, relay, source, mount, fault):
                               stderr=None if check else subprocess.PIPE)
 
     renamed = mount / "renamed"
-    cli("import", source, name)
+    flags = ["--layered"] if layered else []
+    cli("import", *flags, source, name)
+    if fault.startswith("fork_"):
+        return fork_boundary(cli, relay, proxy, mount, name, fault.removeprefix("fork_"))
     if fault == "write":
         relay.fault = "startup"
         start = monotonic()
@@ -204,6 +234,7 @@ def check(binary, relay, source, mount, fault):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--layered", action="store_true")
     args = parser.parse_args()
     with ThreadingTCPServer(("127.0.0.1", 0), Relay) as relay:
         relay.fault = None
@@ -214,6 +245,9 @@ if __name__ == "__main__":
             for i in range(4):
                 Path(source, str(i)).write_bytes(b"x" * 8192)
             mount = Path(tempfile.mkdtemp())
-            for fault in ("write", "late_ack", "query", "commit", "ack", "rename"):
-                check(args.binary.resolve(), relay, source, mount, fault)
+            faults = ["write", "late_ack", "query", "commit", "ack", "rename"]
+            if args.layered:
+                faults.extend(["fork_commit", "fork_ack"])
+            for fault in faults:
+                check(args.binary.resolve(), relay, source, mount, fault, args.layered)
             mount.rmdir()

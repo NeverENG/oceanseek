@@ -170,9 +170,31 @@ impl Drop for Cleanup<'_> {
     }
 }
 #[cfg(target_os = "linux")]
+fn import_fixture(layered: bool, input: &str, name: &str) -> Result<()> {
+    if layered {
+        run(&["import", "--layered", input, name])?;
+    } else {
+        run(&["import", input, name])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
 fn read_only_mount() -> Result<()> {
+    check_read_only_mount(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
+fn layered_read_only_mount() -> Result<()> {
+    check_read_only_mount(true)
+}
+
+#[cfg(target_os = "linux")]
+fn check_read_only_mount(layered: bool) -> Result<()> {
     use std::{
         ffi::OsStr,
         os::unix::{ffi::OsStrExt, fs::FileExt},
@@ -194,7 +216,7 @@ fn read_only_mount() -> Result<()> {
     for i in 0..18 {
         fs::write(input.join(format!("sub/.{i:02}")), [i])?;
     }
-    run(&["import", input.to_str().unwrap(), &name])?;
+    import_fixture(layered, input.to_str().unwrap(), &name)?;
     fs::remove_dir_all(&input)?;
     run(&["mount", "--read-only", &name, point])?;
     let guard = Cleanup(point);
@@ -251,6 +273,18 @@ fn read_only_mount() -> Result<()> {
 #[test]
 #[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
 fn writable_mount() -> Result<()> {
+    check_writable_mount(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
+fn layered_writable_mount() -> Result<()> {
+    check_writable_mount(true)
+}
+
+#[cfg(target_os = "linux")]
+fn check_writable_mount(layered: bool) -> Result<()> {
     use std::{
         io::Write,
         os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
@@ -275,7 +309,7 @@ fn writable_mount() -> Result<()> {
     fs::create_dir(input.join("scan"))?;
     fs::write(input.join("scan/a"), [0, 255])?;
     fs::write(input.join("scan/b"), [0x81; 4096])?;
-    run(&["import", input.to_str().unwrap(), &name])?;
+    import_fixture(layered, input.to_str().unwrap(), &name)?;
     fs::remove_dir_all(&input)?;
     run(&["mount", &name, point])?;
     let guard = Cleanup(point);
@@ -555,6 +589,18 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
 #[test]
 #[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
 fn fork_while_mounted() -> Result<()> {
+    check_fork_while_mounted(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
+fn layered_fork_while_mounted() -> Result<()> {
+    check_fork_while_mounted(true)
+}
+
+#[cfg(target_os = "linux")]
+fn check_fork_while_mounted(layered: bool) -> Result<()> {
     use std::{io::Write, os::unix::fs::FileExt};
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -565,7 +611,7 @@ fn fork_while_mounted() -> Result<()> {
     let child = format!("{name}-child");
     let parent_path = base.to_str().unwrap();
     let child_path = trial.to_str().unwrap();
-    run(&["import", parent_path, &name])?;
+    import_fixture(layered, parent_path, &name)?;
     run(&["mount", &name, parent_path])?;
     let parent_mount = Cleanup(parent_path);
     let log = base.join("log");
@@ -621,14 +667,30 @@ fn fork_while_mounted() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn start_worker(name: &str, point: &str) -> Result<std::process::Child> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    // Own the worker so we can interrupt it before the final FUSE RELEASE.
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_oceanfs"))
+        .env("OCEANFS_URL", std::env::var("OCEANFS_TEST_URL")?)
+        .args(["serve", name, point])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    BufReader::new(worker.stdout.take().unwrap()).read_line(&mut ready)?;
+    assert_eq!(ready, "READY\n");
+    Ok(worker)
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
 async fn detached_file_recovery() -> Result<()> {
     use oceanfs::volume::Volume;
     use std::{
-        io::{BufRead, BufReader},
         os::unix::fs::{FileExt, MetadataExt},
-        process::Stdio,
         time::{Duration, Instant},
     };
 
@@ -652,15 +714,7 @@ async fn detached_file_recovery() -> Result<()> {
         .await?
         .unwrap();
 
-    // Own the worker so we can interrupt it before the final FUSE RELEASE.
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_oceanfs"))
-        .env("OCEANFS_URL", std::env::var("OCEANFS_TEST_URL")?)
-        .args(["serve", &name, point])
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut ready = String::new();
-    BufReader::new(worker.stdout.take().unwrap()).read_line(&mut ready)?;
-    assert_eq!(ready, "READY\n");
+    let mut worker = start_worker(&name, point)?;
     let mounted = Cleanup(point);
     let path = work.path().join("file");
     fs::write(&path, vec![0x51; 1024 * 1024 + 1])?;
@@ -868,5 +922,253 @@ fn direct_import() -> Result<()> {
         assert!(fs::read(point.path().join("dir/empty"))?.is_empty());
         fs::write(point.path().join(file), b"changed")?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
+async fn layered_workspaces() -> Result<()> {
+    use oceanfs::volume::Volume;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+
+    async fn layers(db: &mut Conn, name: &str) -> Result<(Volume, Option<u64>, Option<u64>)> {
+        let (store, shared, head) = db.exec_first(
+            "SELECT store_id,shared_layer,head_layer FROM oceanfs_catalog.volumes WHERE workspace=?",
+            (name,),
+        ).await?.unwrap();
+        Ok((Volume(store), shared, head))
+    }
+
+    let mut db = connect().await?;
+    let base = format!("layers-{}", rand::random::<u64>());
+    let branch = format!("{base}-branch");
+    let tip = format!("{base}-tip");
+    let input = tempfile::tempdir()?;
+    let work = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let a = work.path().to_str().unwrap();
+    let b = other.path().to_str().unwrap();
+    let path = |name: &str| work.path().join(name);
+    let child = |name: &str| other.path().join(name);
+    fs::create_dir(input.path().join("dir"))?;
+    fs::write(input.path().join("dir/file"), b"abcdef")?;
+    for i in 0..520 {
+        fs::write(input.path().join(format!("item{i:03}")), b"root")?;
+    }
+    run(&["import", "--layered", input.path().to_str().unwrap(), &base])?;
+    let (store, _, _) = layers(&mut db, &base).await?;
+    let database = store.database();
+    run(&["fork", &base, &branch])?;
+    run(&["mount", &base, a])?;
+    let parent = Cleanup(a);
+    run(&["mount", &branch, b])?;
+    let sibling = Cleanup(b);
+    assert_eq!(fs::read(child("dir/file"))?, b"abcdef");
+    for name in [&base, &branch] {
+        assert_eq!(layers(&mut db, name).await?, (store, None, None));
+    }
+    for table in ["entries", "files"] {
+        let count: Option<u64> = db
+            .query_first(format!(
+                "SELECT COUNT(*) FROM {database}.{table} WHERE layer_id<>0"
+            ))
+            .await?;
+        assert_eq!(count, Some(0));
+    }
+
+    // Both mounts start with R only. New object identities must be unique
+    // across concurrent first edits, even when the two names match.
+    std::thread::scope(|scope| -> Result<()> {
+        let edits: Vec<_> = [work.path(), other.path()]
+            .into_iter()
+            .flat_map(|dir| {
+                (0..4)
+                    .map(move |i| scope.spawn(move || fs::write(dir.join(format!("new{i}")), [i])))
+            })
+            .collect();
+        for edit in edits {
+            edit.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    let (_, _, head) = layers(&mut db, &base).await?;
+    let (_, _, sibling_head) = layers(&mut db, &branch).await?;
+    assert_ne!(head.unwrap(), sibling_head.unwrap());
+    assert_ne!(
+        fs::metadata(path("new0"))?.ino(),
+        fs::metadata(child("new0"))?.ino()
+    );
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path("dir/file"))?;
+    file.write_all_at(b"X", 1)?;
+    fs::write(path("item000"), b"changed")?;
+    fs::rename(path("dir"), path("moved"))?;
+    assert_eq!(fs::read(child("dir/file"))?, b"abcdef");
+    // Publication failure must roll back the freeze as well as the new name.
+    assert!(!cli(&["fork", &base, &branch])?.status.success());
+    assert_eq!(layers(&mut db, &base).await?, (store, None, head));
+    run(&["fork", &base, &tip])?;
+    assert_eq!(layers(&mut db, &tip).await?, (store, head, None));
+    assert_eq!(layers(&mut db, &base).await?, (store, head, None));
+    file.set_len(3)?;
+    file.set_len(6)?;
+    drop(file);
+    assert_eq!(fs::read(path("moved/file"))?, b"aXc\0\0\0");
+    drop(sibling);
+    run(&["drop", &branch])?;
+    run(&["mount", &tip, b])?;
+    let frozen = Cleanup(b);
+    assert_eq!(fs::read(child("moved/file"))?, b"aXcdef");
+    assert!(!child("dir").try_exists()?);
+    drop(frozen);
+    run(&["drop", &tip])?;
+
+    // A subsequent fork must fold S into H, then reclaim the last old S.
+    run(&["fork", &base, &tip])?;
+    let (same, shared, private) = layers(&mut db, &base).await?;
+    assert_eq!(same, store);
+    assert_eq!(private, None);
+    assert_ne!(shared.unwrap(), head.unwrap());
+    let old: Option<u64> = db
+        .exec_first(
+            format!("SELECT COUNT(*) FROM {database}.files WHERE layer_id=?"),
+            (head,),
+        )
+        .await?;
+    assert_eq!(old, Some(0));
+    assert_eq!(fs::read(path("new2"))?, [2]);
+
+    // Keep an inherited inode open across unlink, recreation and another fork.
+    let old = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path("item000"))?;
+    let removed_id = old.metadata()?.ino();
+    fs::remove_file(path("item000"))?;
+    fs::write(path("item000"), b"replacement")?;
+    fs::remove_file(path("item511"))?;
+    run(&["fork", &base, &branch])?;
+    old.write_all_at(b"gone", 0)?;
+    let mut buf = [0; 4];
+    old.read_exact_at(&mut buf, 0)?;
+    assert_eq!(&buf, b"gone");
+    drop(old);
+    let (_, pinned_snapshot, _) = layers(&mut db, &branch).await?;
+    let leaks: Option<u64> = db
+        .exec_first(
+            format!("SELECT COUNT(*) FROM {database}.entries WHERE layer_id=? AND parent_id=0"),
+            (pinned_snapshot.unwrap(),),
+        )
+        .await?;
+    assert_eq!(leaks, Some(0));
+    let leaked_body: Option<u64> = db
+        .exec_first(
+            format!("SELECT COUNT(*) FROM {database}.files WHERE layer_id=? AND id=?"),
+            (pinned_snapshot.unwrap(), removed_id),
+        )
+        .await?;
+    assert_eq!(leaked_body, Some(0));
+    drop(parent);
+    let retired = String::from_utf8(run(&["drop", "--defer", &base])?)?;
+    run(&["fork", &tip, &base])?;
+    run(&["recover", retired.trim()])?;
+    run(&["drop", &tip])?;
+    run(&["drop", &base])?;
+    run(&["mount", &branch, b])?;
+    let last = Cleanup(b);
+    assert_eq!(fs::read(child("moved/file"))?, b"aXc\0\0\0");
+    assert_eq!(fs::read(child("item000"))?, b"replacement");
+    assert!(!child("item511").try_exists()?);
+    let names = fs::read_dir(other.path())?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(names.len(), 519 + 4 + 1);
+    assert_eq!(
+        names.iter().collect::<std::collections::HashSet<_>>().len(),
+        names.len()
+    );
+    // Race one FUSE write against the fork. A later write through the same
+    // descriptor must never affect the published snapshot.
+    let fd = fs::OpenOptions::new().write(true).open(child("new2"))?;
+    for i in 0..3 {
+        fd.write_all_at(&[1; 4096], 0)?;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let write = scope.spawn(|| {
+                barrier.wait();
+                fd.write_all_at(&[2; 4096], 0)
+            });
+            barrier.wait();
+            run(&["fork", &branch, &tip])?;
+            write.join().unwrap()?;
+            Ok(())
+        })?;
+        fd.write_all_at(&[3; 4096], 0)?;
+        run(&["mount", "--read-only", &tip, a])?;
+        let reader = Cleanup(a);
+        let bytes = fs::read(path("new2"))?;
+        assert!(bytes == [1; 4096] || bytes == [2; 4096], "torn fork {i}");
+        assert_eq!(fs::read(child("new2"))?, [3; 4096]);
+        drop(reader);
+        run(&["drop", &tip])?;
+    }
+    drop(fd);
+    drop(last);
+    run(&["drop", &branch])?;
+    let count: Option<u64> = db
+        .exec_first(
+            "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name=?",
+            (database,),
+        )
+        .await?;
+    assert_eq!(count, Some(0));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
+async fn layered_worker_recovery() -> Result<()> {
+    let mut db = connect().await?;
+    let name = format!("crash-{}", rand::random::<u64>());
+    let temp = tempfile::tempdir()?;
+    let point = temp.path().to_str().unwrap();
+    let path = temp.path().join("file");
+    fs::write(&path, b"original")?;
+    import_fixture(true, point, &name)?;
+    fs::remove_file(&path)?;
+    let store = catalog::resolve(&mut db, &name.parse().unwrap())
+        .await?
+        .unwrap()
+        .database();
+    let counts = format!(
+        "SELECT (SELECT COUNT(*) FROM {store}.entries WHERE parent_id=0),
+                                  (SELECT COUNT(*) FROM {store}.files WHERE layer_id=0)"
+    );
+    let mut worker = start_worker(&name, point)?;
+    let mounted = Cleanup(point);
+    let open = fs::File::open(&path)?;
+    fs::remove_file(&path)?;
+    fs::write(&path, b"replacement")?;
+    worker.kill()?;
+    worker.wait()?;
+    drop(open);
+    drop(mounted);
+    assert_eq!(
+        db.query_first::<(u64, u64), _>(&counts).await?,
+        Some((1, 2))
+    );
+    run(&["mount", "--read-only", &name, point])?;
+    let reader = Cleanup(point);
+    assert_eq!(
+        db.query_first::<(u64, u64), _>(&counts).await?,
+        Some((0, 2))
+    );
+    assert_eq!(fs::read(&path)?, b"replacement");
+    drop(reader);
+    run(&["drop", &name])?;
     Ok(())
 }

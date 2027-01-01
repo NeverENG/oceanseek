@@ -2,12 +2,13 @@
 #[cfg(target_os = "linux")]
 mod change;
 use crate::{
+    layer::View,
     object::{Attributes, Metadata},
     volume::Volume,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use change::{Change, Name};
-use mysql_async::{Conn, Result, prelude::Queryable};
+use mysql_async::{Result, prelude::Queryable};
 
 const BATCH: usize = 512;
 
@@ -19,9 +20,15 @@ pub(crate) const SYMLINK: u8 = 3;
 pub type Siblings = std::collections::BTreeMap<Vec<u8>, Metadata>;
 
 #[derive(Clone, Copy)]
-pub struct Namespace(Volume);
+pub struct Namespace(View);
 
 impl Volume {
+    pub fn namespace(self) -> Namespace {
+        View::native(self).namespace()
+    }
+}
+
+impl View {
     pub fn namespace(self) -> Namespace {
         Namespace(self)
     }
@@ -30,7 +37,7 @@ impl Volume {
 impl Namespace {
     pub fn directory(self, parent: u64) -> Directory {
         Directory {
-            volume: self.0,
+            view: self.0,
             parent,
             start: 0,
             after: Vec::new(),
@@ -39,15 +46,27 @@ impl Namespace {
         }
     }
 
+    // Inherited layers are immutable and never contain open-handle markers.
+    fn detached_scope(self) -> Option<String> {
+        match self.0.private() {
+            Some(layer) => Some(format!(" AND e.layer_id={layer} AND f.layer_id={layer}")),
+            None if self.0.layered => None,
+            None => Some(String::new()),
+        }
+    }
+
     // Delete the marker and the object in one statement. Never delete by
     // inode alone: after a remount the number may belong to a linked file.
     #[cfg(target_os = "linux")]
     pub(crate) async fn release_detached(self, db: &mut impl Queryable, id: u64) -> Result<()> {
-        let name = self.0.database();
+        let name = self.0.store.database();
+        let Some(scope) = self.detached_scope() else {
+            return Ok(());
+        };
         db.exec_drop(
             format!(
                 "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
-                     WHERE e.parent_id=0 AND e.name=? AND e.file_id=?"
+                     WHERE e.parent_id=0 AND e.name=? AND e.file_id=?{scope}"
             ),
             (id.to_be_bytes(), id),
         )
@@ -56,27 +75,38 @@ impl Namespace {
 
     /// Only for an unpublished branch or an exclusively claimed mount.
     /// A clean volume needs one empty primary-key range read and no DML.
-    pub(crate) async fn reap_detached(self, db: &mut Conn) -> anyhow::Result<()> {
-        let name = self.0.database();
+    pub(crate) async fn reap_detached(self, db: &mut impl Queryable) -> anyhow::Result<()> {
+        let name = self.0.store.database();
+        let Some(scope) = self.detached_scope() else {
+            return Ok(());
+        };
+        let prefix = self
+            .0
+            .private()
+            .map(|l| format!("layer_id={l} AND "))
+            .unwrap_or_default();
         const BATCH: usize = 64;
         let scan = format!(
-            "SELECT name FROM {name}.entries WHERE parent_id=0 ORDER BY name LIMIT {BATCH}"
+            "SELECT name FROM {name}.entries WHERE {prefix}parent_id=0 ORDER BY name LIMIT {BATCH}"
         );
         loop {
             let keys: Vec<Vec<u8>> = db.query(&scan).await?;
             let Some(last) = keys.last() else {
                 return Ok(());
             };
-            db.exec_drop(
-                format!(
-                    "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
-                         WHERE e.parent_id=0 AND e.name<=? AND e.file_id>1"
-                ),
-                (last,),
-            )
-            .await?;
+            let result = db
+                .exec_iter(
+                    format!(
+                        "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
+                         WHERE e.parent_id=0 AND e.name<=? AND e.file_id>1{scope}"
+                    ),
+                    (last,),
+                )
+                .await?;
+            let affected = result.affected_rows();
+            result.drop_result().await?;
             anyhow::ensure!(
-                db.affected_rows() == 2 * keys.len() as u64,
+                affected == 2 * keys.len() as u64,
                 "inconsistent detached entries"
             );
             if keys.len() < BATCH {
@@ -106,12 +136,13 @@ impl Namespace {
         name: &[u8],
         prefetch: bool,
     ) -> Result<Siblings> {
-        let schema = self.0.database();
         let limit = if prefetch { 64 } else { 1 };
         let sql = format!(
             "SELECT e.name,f.id,f.mode,f.size,f.mtime_ns,f.ctime_ns
-            FROM {schema}.entries e JOIN {schema}.files f ON f.id=e.file_id
-            WHERE e.parent_id=? AND e.name >= ? ORDER BY e.name LIMIT {limit}"
+            FROM {} e JOIN {} f ON f.id=e.file_id
+            WHERE e.parent_id=? AND e.name >= ? ORDER BY e.name LIMIT {limit}",
+            self.0.entries(),
+            self.0.attributes()
         );
         let rows = db
             .exec_map(
@@ -127,11 +158,11 @@ impl Namespace {
 
     /// Resolve both synthetic directory entries together, including root's self-link.
     pub async fn dots(self, db: &mut impl Queryable, id: u64) -> Result<Option<[Metadata; 2]>> {
-        let schema = self.0.database();
+        let files = self.0.attributes();
         let sql = format!(
             "SELECT d.id,d.mode,d.size,d.mtime_ns,d.ctime_ns,
                                    p.id,p.mode,p.size,p.mtime_ns,p.ctime_ns
-            FROM {schema}.files d JOIN {schema}.files p ON p.id=d.parent_id WHERE d.id=?"
+            FROM {files} d JOIN {files} p ON p.id=d.parent_id WHERE d.id=?"
         );
         type Pair = (u64, u16, u64, i64, i64, u64, u16, u64, i64, i64);
         let pair: Option<Pair> = db.exec_first(sql, (id,)).await?;
@@ -150,7 +181,7 @@ pub struct Entry {
 }
 
 pub struct Directory {
-    volume: Volume,
+    view: View,
     parent: u64,
     start: u64,
     after: Vec<u8>,
@@ -159,6 +190,11 @@ pub struct Directory {
 }
 
 impl Directory {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind(&mut self, view: View) {
+        self.view = view;
+    }
+
     fn index(&self, offset: u64) -> Option<usize> {
         let index = offset.checked_sub(self.start)?;
         (index <= self.rows.len() as u64).then_some(index as usize)
@@ -241,9 +277,9 @@ impl Directory {
             // Only a seek outside the window needs an ordinal lookup.
             _ => {
                 let sql = format!(
-                    "SELECT name FROM {}.entries WHERE parent_id=?
+                    "SELECT name FROM {} e WHERE parent_id=?
                     ORDER BY name LIMIT 1 OFFSET ?",
-                    self.volume.database()
+                    self.view.entries()
                 );
                 let Some(name) = db.exec_first(sql, (self.parent, offset - 1)).await? else {
                     return Ok(&[]);
@@ -251,7 +287,7 @@ impl Directory {
                 name
             }
         };
-        let sql = scan_sql(self.volume, plus, limit);
+        let sql = scan_sql(self.view, plus, limit);
         let params = (self.parent, after.as_slice());
         let rows: Vec<Entry> = if plus {
             db.exec_map(
@@ -282,15 +318,16 @@ impl Directory {
     }
 }
 
-fn scan_sql(volume: Volume, plus: bool, limit: usize) -> String {
-    let db = volume.database();
+fn scan_sql(view: View, plus: bool, limit: usize) -> String {
+    let entries = view.entries();
     let projection = if plus {
         format!(
             "e.name, e.file_id, e.kind, f.mode, f.size, f.mtime_ns, f.ctime_ns
-                 FROM {db}.entries e JOIN {db}.files f ON f.id = e.file_id"
+                 FROM {entries} e JOIN {} f ON f.id = e.file_id",
+            view.attributes()
         )
     } else {
-        format!("e.name, e.file_id, e.kind FROM {db}.entries e")
+        format!("e.name, e.file_id, e.kind FROM {entries} e")
     };
     format!(
         "SELECT {projection} WHERE e.parent_id = ? AND e.name > ?
@@ -305,7 +342,7 @@ mod tests {
     #[test]
     fn only_plus_joins_and_neither_scan_transfers_lobs() {
         for plus in [true, false] {
-            let sql = scan_sql(Volume([0; 16]), plus, BATCH);
+            let sql = scan_sql(View::native(Volume([0; 16])), plus, BATCH);
             assert_eq!(sql.contains("JOIN"), plus);
             assert!(!sql.contains("content") && !sql.contains('*'));
             assert!(sql.contains("e.name > ?"));

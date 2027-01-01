@@ -2,7 +2,9 @@
 
 本文记录[当前实现](README.md)与 [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15) 的验收路径。多工作空间共享物理卷与 M:N 调度的目标架构见 [ADR 0001](decisions/0001-agent-workspace-runtime.md)。
 
-**当前版本中，一个工作空间名指向一个 OceanSeek 数据库，每个分支由原生 `FORK DATABASE` 创建。** Agent 调度器通过六个命令管理工作空间，Agent 里的 Git、编辑器和编译器通过挂载目录访问文件。导入完成后，移走原始目录、停止服务或更换挂载点都不影响已提交的文件。
+**默认布局中，一个工作空间名指向一个 OceanSeek 数据库，每个分支由原生 `FORK DATABASE` 创建。** Agent 调度器通过六个命令管理工作空间，Agent 里的 Git、编辑器和编译器通过挂载目录访问文件。导入完成后，移走原始目录、停止服务或更换挂载点都不影响已提交的文件。
+
+`import --layered` 可启用[方案 B 的首版实现](LAYERS.md)。同一项目的工作空间共享一个 OceanSeek 数据库，干净分叉只插入一行 Catalog 绑定。下文的物理分叉、源卷保护和 DDL 恢复流程描述默认布局。
 
 当前版本已实现导入、分叉、读写挂载、列举、卸载、删除和按卷 ID 回收。原生分叉、LOB 追加与读写挂载已在 Linux 6.12 和 OceanSeek 4.6.3.1 上验证。源码依据为 OceanSeek `55843803`。
 
