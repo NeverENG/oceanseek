@@ -2,6 +2,8 @@
 
 **状态**　已采纳为目标架构。当前可运行能力、命令和 Schema 以 [DESIGN.md](../DESIGN.md) 为准。
 
+**配套设计**　[方案 B · Layer 与 View](../LAYERS.md) 推演统一存储、工作空间分叉和有界读取。具体层数与执行计划仍待验证。
+
 **OceanFS 是 OceanSeek 之上的 Agent Workspace Runtime。以不可变数据共享为基础，以增量计算为核心，以异步调度和批处理提高资源效率。**
 
 一个物理 Volume 承载多个逻辑 Workspace。**从已有基线创建一个未修改、未挂载的 Workspace，目标是只新增一条 Catalog 绑定记录。** 它复用现有基线，不复制文件树，不建私有数据库，也不常驻线程、连接或定时器。挂载和执行请求的成本另计。
