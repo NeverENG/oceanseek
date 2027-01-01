@@ -61,10 +61,18 @@ pub struct VolumeSession {
     volume: Volume,
     pool: Pool,
     runtime: Handle,
+    commit_failed: fn(mysql_async::Error) -> !,
 }
 
 impl VolumeSession {
-    pub async fn new(volume: Volume, pool: Pool, read_only: bool) -> anyhow::Result<Self> {
+    /// A failed COMMIT can leave the kernel with stale dentries and file
+    /// lengths. The mount owner must disconnect this session before replying.
+    pub async fn new(
+        volume: Volume,
+        pool: Pool,
+        read_only: bool,
+        commit_failed: fn(mysql_async::Error) -> !,
+    ) -> anyhow::Result<Self> {
         use anyhow::Context;
         let (next_inode, native_append) = if read_only {
             (0, false)
@@ -93,6 +101,7 @@ impl VolumeSession {
             volume,
             pool,
             runtime: Handle::current(),
+            commit_failed,
         })
     }
 
@@ -168,7 +177,11 @@ impl VolumeSession {
             let mut tx = self.pool.start_transaction(TxOpts::default()).await?;
             match run(&mut tx).await {
                 Ok(value) => {
-                    tx.commit().await?;
+                    if let Err(error) = tx.commit().await {
+                        // A later O_APPEND could otherwise overwrite committed
+                        // bytes using the kernel's old EOF. Never replay it.
+                        (self.commit_failed)(error);
+                    }
                     Ok(value)
                 }
                 Err(error) => {
@@ -177,8 +190,7 @@ impl VolumeSession {
                 }
             }
         });
-        // A lost commit response is ambiguous. Discard speculative metadata
-        // even on error and never replay an append.
+        // Discard speculative reads even after a failed statement.
         self.epoch.fetch_add(1, Ordering::AcqRel);
         result
     }

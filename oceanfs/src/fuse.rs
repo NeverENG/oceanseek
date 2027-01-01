@@ -266,13 +266,14 @@ impl OceanFs {
             .session
             .insert((parent.0, name.as_bytes()), mode, target)
         {
-            Ok(node) => reply.entry(&TTL, &self.owner.attr(node.id, &node.attr), GENERATION),
+            Ok(node) => {
+                self.session.pin([node.id]);
+                reply.entry(&TTL, &self.owner.attr(node.id, &node.attr), GENERATION);
+            }
             Err(e) => reply.error(e.into()),
         }
     }
 
-    // Only an existing handle can still refer to a detached inode. Keep
-    // reference tracking off the directory enumeration and lookup paths.
     fn reply_attr(&self, node: session::Result<Node>, reply: ReplyAttr) {
         match node {
             Ok(node) => {
@@ -365,13 +366,12 @@ impl OceanFs {
             offset += 1;
         }
         if offset > start {
-            self.scan.observe(
-                epoch,
-                ino.0,
-                parent,
-                start - 2,
-                &rows[..(offset - start) as usize],
-            );
+            let sent = &rows[..(offset - start) as usize];
+            // Only positive PLUS entries that fit count, excluding dot entries.
+            if plus {
+                self.session.pin(sent.iter().map(|row| row.file_id));
+            }
+            self.scan.observe(epoch, ino.0, parent, start - 2, sent);
         }
         Ok(())
     }
@@ -400,7 +400,10 @@ impl Filesystem for OceanFs {
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         match self.resolve(parent.0, name.as_bytes()) {
-            Ok(node) => reply.entry(&TTL, &self.owner.attr(node.id, &node.attr), GENERATION),
+            Ok(node) => {
+                self.session.pin([node.id]);
+                reply.entry(&TTL, &self.owner.attr(node.id, &node.attr), GENERATION);
+            }
             // Linux accepts nodeid zero as a negative dentry with a TTL. Only
             // cache genuine misses, never a connection or storage failure.
             Err(Errno::ENOENT) => {
@@ -414,6 +417,11 @@ impl Filesystem for OceanFs {
             }
             Err(e) => reply.error(e),
         }
+    }
+
+    fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {
+        // FORGET has no reply. A failed cleanup leaves a durable marker.
+        let _ = self.session.unpin(ino.0, nlookup);
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
@@ -430,7 +438,7 @@ impl Filesystem for OceanFs {
         if self.kernel_open {
             return reply.error(Errno::ENOSYS);
         }
-        self.session.opened(ino.0);
+        self.session.pin([ino.0]);
         // With explicit OPEN, skip FLUSH on read-only descriptors.
         let mut cache = FopenFlags::FOPEN_KEEP_CACHE;
         if flags.acc_mode() == OpenAccMode::O_RDONLY {
@@ -455,7 +463,8 @@ impl Filesystem for OceanFs {
             None,
         ) {
             Ok(node) => {
-                self.session.opened(node.id);
+                // CREATE returns both an entry and an open handle.
+                self.session.pin([node.id, node.id]);
                 reply.created(
                     &TTL,
                     &self.owner.attr(node.id, &node.attr),
@@ -638,7 +647,7 @@ impl Filesystem for OceanFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        finish(reply, self.session.closed(ino.0));
+        finish(reply, self.session.unpin(ino.0, 1));
     }
 
     fn read(
@@ -669,7 +678,7 @@ impl Filesystem for OceanFs {
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.session.opened(ino.0);
+        self.session.pin([ino.0]);
         let epoch = self.session.epoch();
         let dir = OpenDir {
             epoch,
@@ -722,7 +731,7 @@ impl Filesystem for OceanFs {
             dirs.unpublish(ino.0, fh.0);
             dirs.handles.remove(&fh.0);
         }
-        finish(reply, self.session.closed(ino.0));
+        finish(reply, self.session.unpin(ino.0, 1));
     }
 }
 #[cfg(test)]

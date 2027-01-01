@@ -178,7 +178,12 @@ before replying. A large system call may span several requests. Kernel
 writeback caching is disabled. An append at EOF uses OceanSeek
 `LOB_WRITEAPPEND` after locking the file row. Linux resolves the append offset.
 Only the MariaDB compatibility path uses `CONCAT` for append. Ambiguous
-commits are never retried.
+commits are never retried. A statement failure before COMMIT fails that
+request. Later requests can use a fresh connection. Any error returned
+by COMMIT terminates the affected mount worker. Linux may still have
+cached the old file length or pathname. Stop using the mount, close its
+descriptors, unmount and remount. Verify the result of all in-flight
+changes before deciding whether to retry. A failed write may have committed.
 
 | Operation | Current behavior |
 | --- | --- |
@@ -195,9 +200,10 @@ limits may be lower. Ordinary sequential append and truncate-to-zero avoid
 these rebuild limits. Sparse allocation, hard links, writable mmap, owner
 changes and full POSIX compatibility are outside the current contract.
 Open files remain accessible through their existing handles after unlink or
-replacement and report a link count of zero. The last FUSE release deletes
-both the file and its private entry. Linux can deliver that release after
-close returns. This guarantee excludes O_PATH references that bypass OPEN.
+replacement and report a link count of zero. Writable mounts count both
+kernel lookup references and open handles, including the lookup held by
+`O_PATH`. Linux may deliver FORGET and RELEASE asynchronously. The final
+reference triggers deletion of the file and its private entry.
 
 A fork inherits no handles. OceanFS removes detached objects from the child
 before publishing it. After a worker crash, unmount the disconnected mount
@@ -214,19 +220,29 @@ identify those historical rows. Do not mix worker versions on a volume.
 
 Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names. Lifecycle tests delete their own volumes.
 Other tests may leave volumes for inspection. The first test also works against local MySQL 8.4.
-Mount tests require Linux FUSE. MariaDB can exercise the first four paths
+Mount tests require Linux FUSE. MariaDB can exercise the first five paths
 with a small input tree. The final five tests need native OceanSeek features.
 
 ```sh
 cargo test --locked --test oceanseek import_and_list -- --ignored
 cargo test --locked --test oceanseek read_only_mount -- --ignored
 cargo test --locked --test oceanseek writable_mount -- --ignored
+cargo test --locked --test oceanseek concurrent_replace_and_unlink -- --ignored
 cargo test --locked --test oceanseek lifecycle_recovery -- --ignored
 cargo test --locked --test oceanseek stream_and_fork -- --ignored
 cargo test --locked --test oceanseek fork_while_mounted -- --ignored
 cargo test --locked --test oceanseek detached_file_recovery -- --ignored
 cargo test --locked --test oceanseek branch_lifecycle -- --ignored
 cargo test --locked --test oceanseek direct_import -- --ignored
+```
+
+For [disconnect and lost-response tests](PERFORMANCE.md#transaction-fault-injection)
+use a local disposable tenant with a plaintext TCP test URL and Python 3.
+The script starts a loopback-only relay for the mount. It creates four
+uniquely named volumes and leaves them available for inspection.
+
+```sh
+python3 tests/faults.py target/release/oceanfs
 ```
 
 The writable test compares binary edits with a byte-vector model, checks

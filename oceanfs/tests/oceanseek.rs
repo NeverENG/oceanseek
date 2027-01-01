@@ -421,6 +421,120 @@ fn writable_mount() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
+async fn concurrent_replace_and_unlink() -> Result<()> {
+    use std::{
+        os::unix::fs::{FileExt, MetadataExt},
+        sync::Barrier,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let mut db = connect().await?;
+    let work = tempfile::tempdir()?;
+    let point = work.path().to_str().unwrap();
+    fs::write(work.path().join("pinned"), b"original")?;
+    let name = format!("race-{}", rand::random::<u64>());
+    run(&["import", point, &name])?;
+    fs::remove_file(work.path().join("pinned"))?;
+    let volume = catalog::resolve(&mut db, &name.parse().unwrap())
+        .await?
+        .unwrap();
+    run(&["mount", &name, point])?;
+    let _mount = Cleanup(point);
+    // O_PATH holds a kernel lookup reference without a FUSE OPEN. Prime
+    // READDIRPLUS, unlink, then reopen the original object through procfs.
+    use nix::{
+        fcntl::{OFlag, open},
+        sys::stat::{Mode, fstat},
+    };
+    use std::os::fd::AsRawFd;
+    let path = work.path().join("pinned");
+    assert_eq!(fs::read_dir(work.path())?.count(), 1);
+    let pin = open(&path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())?;
+    let id = fstat(&pin)?.st_ino;
+    fs::remove_file(&path)?;
+    assert!(volume.stat(&mut db, id).await?.is_some());
+    assert_eq!(
+        fs::read(format!("/proc/self/fd/{}", pin.as_raw_fd()))?,
+        b"original"
+    );
+    assert_eq!(fstat(&pin)?.st_nlink, 0);
+    drop(pin);
+
+    let path = work.path().join("current");
+    let next = work.path().join("next");
+    for round in 0..8u8 {
+        fs::write(&path, [b'a', round])?;
+        fs::write(&next, [b'b', round])?;
+        let old = fs::File::options().write(true).open(&path)?;
+        let new = fs::File::options().write(true).open(&next)?;
+        let old_id = old.metadata()?.ino();
+        let new_id = new.metadata()?.ino();
+
+        // An open racing atomic replacement must acquire one of the two
+        // objects. Keep that descriptor across unlink and check its identity.
+        let start = Barrier::new(3);
+        let reader = thread::scope(|scope| -> Result<_> {
+            let read = scope.spawn(|| -> Result<_> {
+                start.wait();
+                let file = fs::File::open(&path)?;
+                let mut tag = [0];
+                file.read_exact_at(&mut tag, 1)?;
+                assert_eq!(tag, [round]);
+                Ok(file)
+            });
+            let write = scope.spawn(|| {
+                start.wait();
+                old.write_all_at(b"A", 0)
+            });
+            start.wait();
+            fs::rename(&next, &path)?;
+            write.join().unwrap()?;
+            read.join().unwrap()
+        })?;
+        assert_eq!(fs::metadata(&path)?.ino(), new_id);
+        let start = Barrier::new(2);
+        thread::scope(|scope| -> Result<()> {
+            let write = scope.spawn(|| {
+                start.wait();
+                new.write_all_at(b"B", 0)
+            });
+            start.wait();
+            fs::remove_file(&path)?;
+            write.join().unwrap()?;
+            Ok(())
+        })?;
+        for (id, tag) in [(old_id, b'A'), (new_id, b'B')] {
+            assert_eq!(
+                volume.read(&mut db, id, 0, 2).await?,
+                Some(vec![tag, round])
+            );
+        }
+        drop((old, new));
+        let id = reader.metadata()?.ino();
+        assert!(id == old_id || id == new_id);
+        let mut bytes = [0; 2];
+        reader.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(bytes, [if id == old_id { b'A' } else { b'B' }, round]);
+        assert_eq!(reader.metadata()?.nlink(), 0);
+    }
+
+    // Allow asynchronous RELEASE to drain without remounting to repair leaks.
+    let schema = volume.database();
+    let counts = format!(
+        "SELECT (SELECT COUNT(*) FROM {schema}.entries), (SELECT COUNT(*) FROM {schema}.files)"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.query_first::<(u64, u64), _>(&counts).await? != Some((0, 1)) {
+        ensure!(Instant::now() < deadline, "leaked rows after replacement");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
 fn fork_while_mounted() -> Result<()> {

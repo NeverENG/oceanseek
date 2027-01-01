@@ -11,7 +11,7 @@ use std::{collections::HashMap, sync::atomic::Ordering, time::SystemTime};
 
 #[derive(Default)]
 pub(super) struct References {
-    count: usize,
+    count: u64,
     detached: bool,
 }
 
@@ -90,9 +90,14 @@ async fn detach(
 }
 
 impl VolumeSession {
-    pub(crate) fn opened(&self, id: u64) {
+    // Both lookup references (including O_PATH) and open handles pin the
+    // object. FORGET and RELEASE can arrive in either order on worker threads.
+    pub(crate) fn pin(&self, ids: impl IntoIterator<Item = u64>) {
         if !self.read_only {
-            self.refs.lock().unwrap().entry(id).or_default().count += 1;
+            let mut refs = self.refs.lock().unwrap();
+            for id in ids {
+                refs.entry(id).or_default().count += 1;
+            }
         }
     }
 
@@ -106,13 +111,13 @@ impl VolumeSession {
                 .is_some_and(|r| r.detached)
     }
 
-    pub(crate) fn closed(&self, id: u64) -> Result<()> {
+    pub(crate) fn unpin(&self, id: u64, count: u64) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
         let mut refs = self.refs.lock().unwrap();
         let state = refs.get_mut(&id).ok_or(Failure(Errno::EBADF))?;
-        state.count -= 1;
+        state.count = state.count.checked_sub(count).ok_or(Failure(Errno::EIO))?;
         if state.count != 0 {
             return Ok(());
         }

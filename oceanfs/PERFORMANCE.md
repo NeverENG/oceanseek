@@ -284,6 +284,54 @@ checks both results against local ripgrep and emits raw timings in ns.
 python3 tests/scan.py ./repo walk ./before ./after --pairs 24 > scans.csv
 ```
 
+## Transaction fault injection
+
+On Linux arm64 6.12 and OceanSeek 4.6.3.1, [faults.py](tests/faults.py)
+uses a loopback TCP relay only for the writable mount. Import and the
+verification mount connect directly. Each trial starts with `log` containing
+`base`, caches a missing target name, and opens an append descriptor.
+The test interrupts an append of `A` or a rename, then tries to append `B`
+through the same descriptor. The first operation reports an error in all
+four cases. Five runs per case and one independent rerun on a clean
+guest gave the following results.
+
+| Disconnected at | Next write | Fresh mount |
+|---|---|---|
+| First prepared execute before COMMIT | Accepted | log = baseB |
+| Before forwarding COMMIT | Rejected | log = base |
+| After receiving COMMIT OK for append | Rejected | log = baseA |
+| After receiving COMMIT OK for rename | Rejected | renamed = base |
+
+The last two cases deliberately discard a confirmed success. At
+`1fd791a4`, losing the append response allowed the next write to overwrite
+`A`, leaving `baseB`. Direct SQL confirmed the baseline overwrite and the
+four new outcomes on both guests. The client cannot infer the result
+of COMMIT from a broken connection. Disconnecting the affected mount
+trades availability for protection against stale kernel offsets and names.
+This test does not model a silent network stall or tenant failover.
+
+One guest running the fault tests, extra stress cases and lifecycle suite
+together logged a soft lockup and a Linux kernel oops in `filp_flush`.
+That run is excluded from the full regression totals. The cause remains
+unresolved. A separate clean guest ran the regression suite without the
+additional load. Long-running mixed workloads still need validation.
+
+## Kernel references and concurrent replacement
+
+At `1fd791a4`, unlinking a file held only by O_PATH deleted its database
+row. The [concurrency test](tests/oceanseek.rs) verifies the row survives,
+reopens the inode via procfs and checks the link count. Each run also races
+open and write against replacement, then unlink against a write, for eight
+rounds. It checks both objects by ID in SQL and waits for all private entries
+to drain without a remount. Five additional runs passed.
+
+A separate walk unlinked 513 files while holding nine O_PATH descriptors.
+The database retained nine private entries and ten file rows including
+the root. All nine descriptors reopened with the expected data. After
+closing them only the root remained. Tracking writable lookup references
+can defer deletion until FORGET and adds an entry per referenced inode
+in the existing reference map. Read-only mounts skip this accounting.
+
 ## Detached object recovery
 
 On Linux 6.12 and OceanSeek 4.6.3.1, the native `detached_file_recovery`
@@ -291,7 +339,7 @@ test kept a 1 MiB + 1 byte file open across unlink, same-name recreation
 and fork. The child had no old file or marker before its first mount.
 The parent descriptor still supported reads and writes. After SIGKILL,
 the source retained the old row until remount. With two independent opens,
-only the last release reclaimed the object.
+reclamation waited for the final handle and lookup reference.
 
 Observed `EXPLAIN` operators on this fixture for the [volume SQL](src/volume.rs)
 were as follows. Plans can vary with statistics.

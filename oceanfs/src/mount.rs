@@ -94,7 +94,13 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
         MountOption::NoSuid,
     ];
     let worker = guard.prepare_mount(&mut pool.get_conn().await?).await?;
-    let storage = VolumeSession::new(volume, pool, read_only).await?;
+    // One process owns precisely one FUSE connection. Close all its fds
+    // on uncertain commit, leaving a disconnected mount for explicit recovery.
+    let storage = VolumeSession::new(volume, pool, read_only, |error| {
+        eprintln!("oceanfs: COMMIT failed, unmount and verify the volume: {error}");
+        std::process::exit(1)
+    })
+    .await?;
     let session = Session::new(OceanFs::new(storage), &path, &config)?.spawn()?;
     // Keep Tokio's I/O driver running while the kernel calls back for getattr.
     tokio::task::spawn_blocking(move || -> Result<()> {

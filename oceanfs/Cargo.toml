@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.18", default-features = false }
-nix = { version = "0.31", features = ["mount", "user", "process"] }
+nix = { version = "0.31", features = ["fs", "mount", "user", "process"] }
 
 [dev-dependencies]
 tempfile = "3"
