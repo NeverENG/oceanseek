@@ -1,6 +1,7 @@
 //! One-shot hints from ordered metadata queries. Listing never loads file data.
 //! The first read of a group fetches small siblings together, then each reply
 //! transfers its bytes to the Linux page cache.
+use crate::fs;
 use crate::namespace::{DIRECTORY, Entry, REGULAR, Siblings};
 use crate::object::{Attributes, Metadata, SMALL_FILE};
 use std::collections::{HashMap, VecDeque};
@@ -142,22 +143,25 @@ impl Scan {
         &self,
         epoch: u64,
         id: u64,
-        fetch: impl FnOnce(Vec<u64>) -> Option<Vec<(u64, Vec<u8>)>>,
-    ) -> Option<Vec<u8>> {
+        fetch: impl FnOnce(Vec<u64>) -> fs::Result<Vec<(u64, Vec<u8>)>>,
+    ) -> Option<fs::Result<Vec<u8>>> {
         let group = {
             let mut window = self.0.lock().unwrap();
             if window.epoch != epoch {
                 return None;
             }
             if let Some(bytes) = window.ready.remove(&id) {
-                return Some(bytes);
+                return Some(Ok(bytes));
             }
             let index = window.groups.iter().position(|ids| ids.contains(&id))?;
             window.groups.remove(index)?
         };
-        // Never hold the window lock across SQL. A missed or failed batch
-        // falls back to the ordinary range read for the requested inode.
-        let rows = fetch(group)?;
+        // Only a miss permits a range read. Retrying a failed batch would
+        // hide the error and start a second timeout for the same request.
+        let rows = match fetch(group) {
+            Ok(rows) => rows,
+            Err(error) => return Some(Err(error)),
+        };
         let mut window = self.0.lock().unwrap();
         if window.epoch != epoch {
             return None;
@@ -167,7 +171,7 @@ impl Scan {
             window.ready.clear();
         }
         window.ready.extend(rows);
-        window.ready.remove(&id)
+        window.ready.remove(&id).map(Ok)
     }
 }
 
@@ -244,11 +248,11 @@ mod tests {
         scan.observe(0, 1, None, 0, &rows);
         let data = scan.read(0, 5, |ids| {
             assert_eq!(ids, [2, 5]);
-            Some(vec![(2, vec![255]), (5, vec![0; 4096])])
+            Ok(vec![(2, vec![255]), (5, vec![0; 4096])])
         });
-        assert_eq!(data.unwrap().len(), 4096);
-        assert_eq!(scan.read(0, 2, |_| unreachable!()), Some(vec![255]));
-        assert_eq!(scan.read(0, 2, |_| unreachable!()), None);
+        assert_eq!(data.unwrap().unwrap().len(), 4096);
+        assert_eq!(scan.read(0, 2, |_| unreachable!()).unwrap().unwrap(), [255]);
+        assert!(scan.read(0, 2, |_| unreachable!()).is_none());
     }
 
     #[test]
@@ -263,9 +267,9 @@ mod tests {
         scan.siblings(1, &siblings);
         let bytes = scan.read(1, 4, |ids| {
             assert_eq!(ids, [7, 4]);
-            Some(vec![(4, vec![255]), (7, vec![1; 4096])])
+            Ok(vec![(4, vec![255]), (7, vec![1; 4096])])
         });
-        assert_eq!(bytes, Some(vec![255]));
+        assert_eq!(bytes.unwrap().unwrap(), [255]);
         assert!(scan.read(2, 7, |_| unreachable!()).is_none());
     }
 
@@ -276,7 +280,7 @@ mod tests {
         scan.observe(0, 1, None, 0, &rows);
         let data = scan.read(0, 1, |_| {
             scan.observe(1, 1, None, 0, &[]);
-            Some(vec![(1, vec![1]), (2, vec![2])])
+            Ok(vec![(1, vec![1]), (2, vec![2])])
         });
         assert!(data.is_none());
         scan.observe(0, 1, None, 0, &rows);
@@ -284,17 +288,24 @@ mod tests {
     }
 
     #[test]
-    fn failed_batch_is_bounded_and_falls_back() {
+    fn failed_batch_returns_the_error_and_consumes_the_group() {
+        use nix::errno::Errno;
         let scan = Scan::default();
         let rows: Vec<_> = (1..=32).map(|id| file(id, 1)).collect();
         scan.observe(0, 1, None, 0, &rows);
-        assert!(
-            scan.read(0, 17, |ids| {
-                assert_eq!(ids, (17..=32).collect::<Vec<_>>());
-                None
-            })
-            .is_none()
-        );
+        let result = scan.read(0, 17, |ids| {
+            assert_eq!(ids, (17..=32).collect::<Vec<_>>());
+            Err(fs::Failure(Errno::ETIMEDOUT))
+        });
+        assert!(matches!(result, Some(Err(fs::Failure(Errno::ETIMEDOUT)))));
         assert!(scan.read(0, 18, |_| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn missing_row_falls_back_but_keeps_its_siblings() {
+        let scan = Scan::default();
+        scan.observe(0, 1, None, 0, &[file(1, 1), file(2, 1)]);
+        assert!(scan.read(0, 1, |_| Ok(vec![(2, vec![42])])).is_none());
+        assert_eq!(scan.read(0, 2, |_| unreachable!()).unwrap().unwrap(), [42]);
     }
 }

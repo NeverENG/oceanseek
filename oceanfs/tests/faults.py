@@ -26,6 +26,9 @@ class Relay(BaseRequestHandler):
         fault = self.server.fault
         stall = False
         if to_db:
+            # The first content query on this fresh mount is prepared here.
+            if fault == "batch" and payload[:1] == b"\x16":
+                self.batch = b"WHERE id IN (" in payload
             self.execute = payload[:1] == b"\x17"  # COM_STMT_EXECUTE
             self.commit = payload == b"\x03COMMIT"
             if not ((fault == "query" and self.execute) or (fault == "commit" and self.commit)):
@@ -37,9 +40,12 @@ class Relay(BaseRequestHandler):
                 or (self.execute and fault in ("reads", "write"))
                 or (ack and fault == "late_ack")
             )
+            if self.execute and fault == "batch":
+                self.server.batch_stalls.append(self.batch)
+                stall = True
             if not stall and not (ack and fault == "ack"):
                 return False
-        if fault != "reads":
+        if fault not in ("reads", "batch"):
             self.server.fault = None
         if stall:
             # Withhold the response until the client closes or the harness
@@ -66,11 +72,36 @@ class Relay(BaseRequestHandler):
                         except OSError:
                             pass
 
-            self.commit = self.execute = False
+            self.commit = self.execute = self.batch = False
             reader = Thread(target=forward, args=(upstream, self.request, False))
             reader.start()
             forward(self.request, upstream, True)
             reader.join()
+
+
+def stalled_batch(relay, mount):
+    # READDIRPLUS groups two small siblings. A failed batch must not
+    # start a second range read with a fresh deadline.
+    assert "tiny" in os.listdir(mount)
+    # O_DIRECT isolates one FUSE READ. Buffered I/O can issue another
+    # kernel request after a failed readahead.
+    fd = os.open(mount / "tiny", os.O_RDONLY | os.O_DIRECT)
+    with os.fdopen(fd, "rb", buffering=0) as f:
+        relay.batch_stalls = []
+        relay.fault = "batch"
+        start = monotonic()
+        try:
+            os.pread(f.fileno(), 4096, 0)
+        except OSError as e:
+            assert e.errno == errno.ETIMEDOUT, e
+        else:
+            raise AssertionError("stalled batch succeeded")
+        finally:
+            relay.fault = None
+        elapsed = monotonic() - start
+        print(f"small read {elapsed:.3f}s, {len(relay.batch_stalls)} stalled executions", flush=True)
+        assert relay.batch_stalls == [True], relay.batch_stalls
+        assert os.pread(f.fileno(), 4096, 0) == b"tiny"
 
 
 def stalled_reads(relay, mount):
@@ -124,6 +155,7 @@ def check(binary, relay, source, mount, fault):
     cli("mount", name, mount, endpoint=proxy)
     try:
         if fault == "write":
+            stalled_batch(relay, mount)
             stalled_reads(relay, mount)
         fd = os.open(mount / "log", os.O_WRONLY | os.O_APPEND)
         try:
@@ -178,6 +210,7 @@ if __name__ == "__main__":
         Thread(target=relay.serve_forever, daemon=True).start()
         with tempfile.TemporaryDirectory() as source:
             Path(source, "log").write_bytes(b"base")
+            Path(source, "tiny").write_bytes(b"tiny")
             for i in range(4):
                 Path(source, str(i)).write_bytes(b"x" * 8192)
             mount = Path(tempfile.mkdtemp())

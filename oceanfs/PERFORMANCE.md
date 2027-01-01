@@ -337,6 +337,24 @@ of COMMIT from a broken connection. Disconnecting the affected mount
 trades availability for protection against stale kernel offsets and names.
 These disconnect cases do not model tenant failover.
 
+### Small-file batch errors
+
+Withhold every execute response during the first read of a four-byte file
+after READDIRPLUS. On Linux 6.12 and OceanSeek 4.6.3.1 the relay checked
+that the first stalled statement was the batch query. With a one-second
+budget, `57b32d0a` issued a second range read after the timeout. Propagating
+the batch error removed that extra execution.
+
+| Read mode | Before | After |
+|---|---:|---:|
+| O_DIRECT, one FUSE request | 2 executions, 2.001 s | 1 execution, 1.002 s |
+| Buffered read | 3 executions, 3.003 s | 2 executions, 2.003 s |
+
+The regression test uses O_DIRECT only to isolate the request. The mount
+still uses Linux page caching. The test requires ETIMEDOUT, then reads the
+original bytes on the same descriptor after restoring traffic. A successful
+batch missing the requested ID can still fall back to a range read.
+
 ### Silent connections
 
 The relay can also hold a response without closing TCP. The test uses

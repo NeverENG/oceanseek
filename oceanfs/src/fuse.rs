@@ -292,8 +292,8 @@ impl OceanFs {
         }
     }
 
-    fn data(&self, ino: INodeNo, offset: u64, size: u32, reply: ReplyData) {
-        match self.session.read(ino.0, offset, size) {
+    fn reply_data(result: fs::Result<Vec<u8>>, reply: ReplyData) {
+        match result {
             Ok(bytes) => reply.data(&bytes),
             Err(e) => reply.error(e.into()),
         }
@@ -668,17 +668,17 @@ impl Filesystem for OceanFs {
     ) {
         if offset == 0
             && size >= SMALL_FILE
-            && let Some(bytes) = self.scan.read(self.session.epoch(), ino.0, |ids| {
-                self.session.read_small(ids).ok()
+            && let Some(result) = self.scan.read(self.session.epoch(), ino.0, |ids| {
+                self.session.read_small(ids)
             })
         {
-            return reply.data(&bytes);
+            return Self::reply_data(result, reply);
         }
-        self.data(ino, offset, size, reply);
+        Self::reply_data(self.session.read(ino.0, offset, size), reply);
     }
 
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
-        self.data(ino, 0, 4096, reply);
+        Self::reply_data(self.session.read(ino.0, 0, 4096), reply);
     }
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
