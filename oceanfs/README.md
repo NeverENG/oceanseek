@@ -173,6 +173,18 @@ Linux mount namespace. A busy mount is left intact on unmount failure.
 
 ## Write semantics
 
+Mounted database operations default to a 30-second deadline. Set
+`OCEANFS_IO_TIMEOUT_MS` to a positive integer in milliseconds before
+mounting to override it. Pool checkout and all statements in one operation
+share the budget, including commit or rollback. Workspace resolution and
+volume initialization each get a startup budget. Import, fork and drop
+have separate lifecycles. This is not a wall-clock limit on a system call.
+Linux can issue several FUSE requests, and requests can wait on local locks.
+
+A timeout before COMMIT returns `ETIMEDOUT` and discards the connection
+if one was acquired. The server may still be rolling back the transaction.
+A timeout during COMMIT follows the same recovery procedure as a lost reply.
+
 Each FUSE write commits its content and attributes in one database transaction
 before replying. A large system call may span several requests. Kernel
 writeback caching is disabled. An append at EOF uses OceanSeek
@@ -236,9 +248,9 @@ cargo test --locked --test oceanseek branch_lifecycle -- --ignored
 cargo test --locked --test oceanseek direct_import -- --ignored
 ```
 
-For [disconnect and lost-response tests](PERFORMANCE.md#transaction-fault-injection)
+For [stall, disconnect and lost-response tests](PERFORMANCE.md#transaction-fault-injection)
 use a local disposable tenant with a plaintext TCP test URL and Python 3.
-The script starts a loopback-only relay for the mount. It creates four
+The script starts a loopback-only relay for the mount. It creates six
 uniquely named volumes and leaves them available for inspection.
 
 ```sh

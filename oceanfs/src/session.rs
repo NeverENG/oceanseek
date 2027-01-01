@@ -9,6 +9,7 @@ use crate::{
     read::{Node, Siblings},
     volume::Volume,
 };
+use futures_util::FutureExt;
 use mysql_async::{Conn, Pool, Transaction, TxOpts, prelude::Queryable};
 pub(crate) use namespace::Change;
 use namespace::References;
@@ -19,9 +20,12 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::runtime::Handle;
+use tokio::{
+    runtime::Handle,
+    time::{Instant, timeout_at},
+};
 pub(crate) use write::{Edit, Mtime};
 
 #[derive(Debug)]
@@ -61,7 +65,8 @@ pub struct VolumeSession {
     volume: Volume,
     pool: Pool,
     runtime: Handle,
-    commit_failed: fn(mysql_async::Error) -> !,
+    io_timeout: Duration,
+    commit_failed: fn(Errno) -> !,
 }
 
 impl VolumeSession {
@@ -71,7 +76,8 @@ impl VolumeSession {
         volume: Volume,
         pool: Pool,
         read_only: bool,
-        commit_failed: fn(mysql_async::Error) -> !,
+        io_timeout: Duration,
+        commit_failed: fn(Errno) -> !,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         let (next_inode, native_append) = if read_only {
@@ -101,6 +107,7 @@ impl VolumeSession {
             volume,
             pool,
             runtime: Handle::current(),
+            io_timeout,
             commit_failed,
         })
     }
@@ -118,7 +125,7 @@ impl VolumeSession {
     }
 
     pub(crate) fn preview(&self, cursor: &mut Directory) -> Result<()> {
-        self.query(async |db| cursor.preview(db).await)
+        self.request(async |db| cursor.preview(db).await)
     }
 
     pub(crate) fn page<'a>(
@@ -127,61 +134,69 @@ impl VolumeSession {
         offset: u64,
         plus: bool,
     ) -> Result<&'a [Entry]> {
-        self.runtime.block_on(async {
-            let mut db = self.pool.get_conn().await?;
-            cursor
-                .page(&mut db, offset, plus)
-                .await
-                .map_err(Failure::from)
-        })
+        self.request(async move |db| cursor.page(db, offset, plus).await)
     }
 
     pub(crate) fn probe(&self, parent: u64, name: &[u8], prefetch: bool) -> Result<Siblings> {
-        self.query(async |db| self.volume.probe(db, parent, name, prefetch).await)
+        self.request(async |db| self.volume.probe(db, parent, name, prefetch).await)
     }
 
     pub(crate) fn read_small(&self, ids: Vec<u64>) -> Result<Vec<(u64, Vec<u8>)>> {
-        self.query(async |db| self.volume.read_small(db, ids).await)
+        self.request(async |db| self.volume.read_small(db, ids).await)
     }
 
     pub(crate) fn read(&self, id: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
-        self.query(async |db| self.volume.read(db, id, offset, size).await)?
+        self.request(async |db| self.volume.read(db, id, offset, size).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
     pub(crate) fn stat(&self, id: u64) -> Result<Node> {
-        self.query(async |db| self.volume.stat(db, id).await)?
+        self.request(async |db| self.volume.stat(db, id).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
     pub(crate) fn dots(&self, id: u64) -> Result<[Node; 2]> {
-        self.query(async |db| self.volume.dots(db, id).await)?
+        self.request(async |db| self.volume.dots(db, id).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
-    fn query<T>(&self, run: impl AsyncFnOnce(&mut Conn) -> mysql_async::Result<T>) -> Result<T> {
+    // Pool checkout and all SQL in one operation share a single deadline.
+    // Construct the timer inside the runtime, not on the FUSE caller thread.
+    fn request<T, E: Into<Failure>>(
+        &self,
+        run: impl AsyncFnOnce(&mut Conn) -> std::result::Result<T, E>,
+    ) -> Result<T> {
         self.runtime.block_on(async {
-            let mut db = self.pool.get_conn().await?;
-            Ok(run(&mut db).await?)
+            let deadline = Instant::now() + self.io_timeout;
+            let mut db = timeout_at(deadline, self.pool.get_conn())
+                .await
+                .map_err(|_| Failure(Errno::ETIMEDOUT))??;
+            match timeout_at(deadline, run(&mut db)).await {
+                Ok(result) => result.map_err(Into::into),
+                Err(_) => {
+                    // Discard even a partially consumed result. Disconnect marks
+                    // the connection unusable before attempting COM_QUIT.
+                    let _ = db.disconnect().now_or_never();
+                    Err(Failure(Errno::ETIMEDOUT))
+                }
+            }
         })
     }
 
     fn transaction<T>(
         &self,
-        run: impl AsyncFnOnce(&mut Transaction<'static>) -> Result<T>,
+        run: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         if self.read_only {
             return Err(Failure(Errno::EROFS));
         }
-        let result: Result<T> = self.runtime.block_on(async {
-            let mut tx = self.pool.start_transaction(TxOpts::default()).await?;
+        let mut committing = false;
+        let result = self.request(async |db| {
+            let mut tx = db.start_transaction(TxOpts::default()).await?;
             match run(&mut tx).await {
                 Ok(value) => {
-                    if let Err(error) = tx.commit().await {
-                        // A later O_APPEND could otherwise overwrite committed
-                        // bytes using the kernel's old EOF. Never replay it.
-                        (self.commit_failed)(error);
-                    }
+                    committing = true;
+                    tx.commit().await?;
                     Ok(value)
                 }
                 Err(error) => {
@@ -190,6 +205,10 @@ impl VolumeSession {
                 }
             }
         });
+        // Dropping a stalled COMMIT is just as ambiguous as losing its ACK.
+        if committing && let Err(Failure(errno)) = &result {
+            (self.commit_failed)(*errno);
+        }
         // Discard speculative reads even after a failed statement.
         self.epoch.fetch_add(1, Ordering::AcqRel);
         result

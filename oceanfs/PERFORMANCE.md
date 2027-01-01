@@ -308,7 +308,28 @@ The last two cases deliberately discard a confirmed success. At
 four new outcomes on both guests. The client cannot infer the result
 of COMMIT from a broken connection. Disconnecting the affected mount
 trades availability for protection against stale kernel offsets and names.
-This test does not model a silent network stall or tenant failover.
+These disconnect cases do not model tenant failover.
+
+### Silent connections
+
+The relay can also hold a response without closing TCP. The test uses
+a 1,000 ms client budget and a separate five-second relay safety limit.
+With `88264a4a`, four parallel cold reads waited for the relay to break
+the connections. The harness observed two groups of four requests about
+five seconds apart and eventually received EIO. The client had no deadline.
+
+| Withheld response | Elapsed in one local run | Outcome |
+|---|---:|---|
+| Initial server greeting | 1.002 s | Mount failed, next mount succeeded |
+| Four parallel 8 KiB reads | 2.004 s | All returned ETIMEDOUT, all four rereads matched |
+| Prepared execute inside the write transaction | 1.002 s | ETIMEDOUT, next append succeeded, log = baseB |
+| COMMIT OK for append | 1.002 s | Worker disconnected, next write rejected, log = baseA |
+
+The parallel read time covers the application calls. A diagnostic run
+showed two waves of four database operations about one second apart.
+The deadline applies to each database operation. A single application
+read can involve multiple requests. Direct SQL and a fresh mount agreed
+on the contents of all six volumes in the extended test.
 
 One guest running the fault tests, extra stress cases and lifecycle suite
 together logged a soft lockup and a Linux kernel oops in `filp_flush`.

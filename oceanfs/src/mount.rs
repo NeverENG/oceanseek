@@ -14,8 +14,10 @@ use oceanfs::{
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 const WORKERS: usize = 4;
@@ -56,16 +58,31 @@ pub async fn serve(name: Workspace, path: PathBuf, read_only: bool) -> Result<()
 
 async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
     setsid()?;
+    let io_timeout = match std::env::var("OCEANFS_IO_TIMEOUT_MS") {
+        Ok(value) => Duration::from_millis(
+            value
+                .parse::<NonZeroU32>()
+                .context("OCEANFS_IO_TIMEOUT_MS must be a positive integer")?
+                .get()
+                .into(),
+        ),
+        Err(std::env::VarError::NotPresent) => Duration::from_secs(30),
+        Err(e) => return Err(e.into()),
+    };
     let opts = super::options()?;
     // All writes use explicit transactions. Keep prepared statements between requests.
     let pool_opts = opts
         .pool_opts()
         .clone()
         .with_reset_connection(false)
-        .with_inactive_connection_ttl(std::time::Duration::from_secs(30))
+        .with_inactive_connection_ttl(Duration::from_secs(30))
         .with_constraints(PoolConstraints::new(1, WORKERS).unwrap());
     let pool = Pool::new(OptsBuilder::from_opts(opts).pool_opts(pool_opts));
-    let guard = Guard::resolve(&mut pool.get_conn().await?, &name).await?;
+    let guard = tokio::time::timeout(io_timeout, async {
+        Guard::resolve(&mut pool.get_conn().await?, &name).await
+    })
+    .await
+    .context("workspace lookup timed out")??;
     let volume = guard.volume();
     let source = format!("{PREFIX}{}", volume.database());
     let dir = fs::File::open(&path)?;
@@ -93,14 +110,19 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
-    let worker = guard.prepare_mount(&mut pool.get_conn().await?).await?;
-    // One process owns precisely one FUSE connection. Close all its fds
-    // on uncertain commit, leaving a disconnected mount for explicit recovery.
-    let storage = VolumeSession::new(volume, pool, read_only, |error| {
-        eprintln!("oceanfs: COMMIT failed, unmount and verify the volume: {error}");
-        std::process::exit(1)
+    let (worker, storage) = tokio::time::timeout(io_timeout, async {
+        let worker = guard.prepare_mount(&mut pool.get_conn().await?).await?;
+        // One process owns precisely one FUSE connection. Close all its fds
+        // on uncertain commit, leaving a disconnected mount for explicit recovery.
+        let storage = VolumeSession::new(volume, pool, read_only, io_timeout, |error| {
+            eprintln!("oceanfs: COMMIT failed, unmount and verify the volume: {error}");
+            std::process::exit(1)
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((worker, storage))
     })
-    .await?;
+    .await
+    .context("volume initialization timed out")??;
     let session = Session::new(OceanFs::new(storage), &path, &config)?.spawn()?;
     // Keep Tokio's I/O driver running while the kernel calls back for getattr.
     tokio::task::spawn_blocking(move || -> Result<()> {
