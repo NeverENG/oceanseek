@@ -2,6 +2,7 @@
 use crate::{directory::Attributes, volume::Volume};
 use mysql_async::{Result, prelude::Queryable};
 
+#[derive(Clone, Copy)]
 pub struct Node {
     pub id: u64,
     pub attr: Attributes,

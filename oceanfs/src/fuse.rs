@@ -134,10 +134,41 @@ struct LookupWindow {
     siblings: Siblings,
 }
 
+/// A directory has one parent. READDIRPLUS already fetched both nodes
+/// needed for its first two records. Hand them to the next open once.
+#[derive(Default)]
+struct DirectoryHints {
+    epoch: u64,
+    pairs: HashMap<u64, [Node; 2]>,
+}
+
+impl DirectoryHints {
+    const LIMIT: usize = 512;
+
+    fn remember(&mut self, epoch: u64, child: Node, parent: Node) {
+        if epoch < self.epoch {
+            return;
+        }
+        if epoch != self.epoch || self.pairs.len() == Self::LIMIT {
+            self.pairs.clear();
+            self.epoch = epoch;
+        }
+        self.pairs.insert(child.id, [child, parent]);
+    }
+
+    fn take(&mut self, epoch: u64, id: u64) -> Option<[Node; 2]> {
+        if self.epoch != epoch {
+            return None;
+        }
+        self.pairs.remove(&id)
+    }
+}
+
 pub struct OceanFs {
     session: VolumeSession,
     owner: Owner,
     lookups: Mutex<LookupWindow>,
+    hints: Mutex<DirectoryHints>,
     next_handle: AtomicU64,
     dirs: Mutex<HashMap<u64, Arc<Mutex<OpenDir>>>>,
 }
@@ -151,6 +182,7 @@ impl OceanFs {
                 gid: getegid().as_raw(),
             },
             lookups: Mutex::default(),
+            hints: Mutex::default(),
             next_handle: AtomicU64::new(1),
             dirs: Mutex::default(),
         }
@@ -250,6 +282,7 @@ impl OceanFs {
             }
         }
         let plus = matches!(page, Page::Plus(_));
+        let parent = dir.dots.map(|dots| dots[0]);
         let cursor = &mut dir.cursor;
         let rows = match cursor.cached(offset - 2, plus) {
             Some(rows) => rows,
@@ -271,6 +304,15 @@ impl OceanFs {
                 &self.owner,
             )? {
                 break;
+            }
+            if row.kind == DIRECTORY
+                && let (Some(parent), Some(attr)) = (parent, row.attributes)
+            {
+                let child = Node {
+                    id: row.file_id,
+                    attr,
+                };
+                self.hints.lock().unwrap().remember(epoch, child, parent);
             }
             offset += 1;
         }
@@ -551,10 +593,11 @@ impl Filesystem for OceanFs {
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         self.session.opened(ino.0);
+        let epoch = self.session.epoch();
         let dir = OpenDir {
-            epoch: self.session.epoch(),
+            epoch,
             cursor: self.session.directory(ino.0),
-            dots: None,
+            dots: self.hints.lock().unwrap().take(epoch, ino.0),
         };
         self.dirs
             .lock()
@@ -611,5 +654,18 @@ mod tests {
         assert!(directory_flags(auto).is_empty());
         assert_eq!(directory_flags(plus), plus);
         assert_eq!(directory_flags(InitFlags::all()), plus | auto);
+    }
+
+    #[test]
+    fn directory_hints_are_single_use_and_cannot_cross_a_rename() {
+        let node = |id| Node::from((id, 0o40755, 0, 0, 0));
+        let mut hints = DirectoryHints::default();
+        hints.remember(0, node(3), node(1));
+        assert!(hints.take(1, 3).is_none());
+        hints.remember(1, node(3), node(2));
+        // A delayed reply from the old parent must not overwrite the new one.
+        hints.remember(0, node(3), node(1));
+        assert_eq!(hints.take(1, 3).unwrap().map(|n| n.id), [3, 2]);
+        assert!(hints.take(1, 3).is_none());
     }
 }

@@ -10,7 +10,7 @@ pub(crate) const REGULAR: u8 = 1;
 pub(crate) const DIRECTORY: u8 = 2;
 pub(crate) const SYMLINK: u8 = 3;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Attributes {
     pub mode: u16,
     pub size: u64,

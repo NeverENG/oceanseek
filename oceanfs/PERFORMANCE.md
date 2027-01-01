@@ -56,6 +56,34 @@ took 1.622 s (19.73 MiB/s). The trials took 236.118, 165.662 and 390.223 ms
 (median 236.118 ms). Both passed all comparisons. These runs have different
 cache and background conditions from the empty-tenant run.
 
+## Recursive walks on fresh mounts
+
+Compare release builds of `60aab9f0` and the directory hint change on the
+Linux arm64 setup above. In a Git repository, create 12 directories, each
+with 8 subdirectories containing 4 short text files each. Put one unique
+line containing `needle` in each file. Commit all 384 files, run `git gc`
+and import the repository once, including `.git`.
+
+For each command, alternate which binary runs first over 12 pairs. Use a
+fresh read-only mount for every invocation and run from its root. Compare
+stdout byte for byte across all runs. Time only the command, including
+process startup. The database stays warm. The disposable tenant used a
+5 s incremental upload interval. Sample the tenant's `ps execute count`
+in `oceanbase.gv$sysstat` immediately before and after each command with
+no other client workload.
+
+| Command | Median ms before | Median ms after | Prepared executions before → after |
+|---|---:|---:|---:|
+| `ls -lR` | 45.750 | 30.955 | 218 → 110 |
+| `rg --sort path needle` | 191.690 | 167.280 | 1,045 → 936 |
+| `git --no-optional-locks status --porcelain` | 208.090 | 188.895 | 1,072 → 964 |
+
+Counts were identical across repetitions for each build. For `ls`, the
+root still needs a metadata query and a listing. All 108 child directories
+reuse the attributes from the parent listing for `.` and `..`, leaving
+one listing query each. Timings varied with background activity. For
+example, Git ranged from 197–595 ms before and 180–399 ms after.
+
 ## Storage experiment
 
 Measure the physical IDs referenced by the four volume databases on one
