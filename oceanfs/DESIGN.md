@@ -1,10 +1,10 @@
 # OceanFS 设计
 
-本文记录[当前实现](README.md)与 [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15) 的验收路径。多工作空间共享物理卷与 M:N 调度的目标架构见 [ADR 0001](decisions/0001-agent-workspace-runtime.md)。
+本文记录[当前实现](README.md)与 [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15) 的验收路径。多 Agent 使用场景见[设计愿景](VISION.md)。预建单库、M:N 调度与跨节点接管的目标架构见 [ADR 0001](decisions/0001-agent-workspace-runtime.md)。
 
 **默认布局中，一个工作空间名指向一个 OceanSeek 数据库，每个分支由原生 `FORK DATABASE` 创建。** Agent 调度器通过六个命令管理工作空间，Agent 里的 Git、编辑器和编译器通过挂载目录访问文件。导入完成后，移走原始目录、停止服务或更换挂载点都不影响已提交的文件。
 
-`import --layered` 可启用[方案 B 的首版实现](LAYERS.md)。同一项目的工作空间共享一个 OceanSeek 数据库，干净分叉只插入一行 Catalog 绑定。下文的物理分叉、源卷保护和 DDL 恢复流程描述默认布局。
+`import --layered` 可启用[分层视图](LAYERS.md)。同一项目的工作空间共享一个 OceanSeek 数据库，干净分叉只插入一行 Catalog 绑定。当前两种布局在导入时都需要建库权限。下文的物理分叉、源卷保护和 DDL 恢复流程描述默认布局。
 
 当前版本已实现导入、分叉、读写挂载、列举、卸载、删除和按卷 ID 回收。原生分叉、LOB 追加与读写挂载已在 Linux 6.12 和 OceanSeek 4.6.3.1 上验证。源码依据为 OceanSeek `55843803`。
 
@@ -228,6 +228,8 @@ Git 能直接按索引顺序检查已跟踪文件，不一定先遍历目录。�
 
 每次变更事务完成后，工作进程在回复前递增本卷的元数据版本号。旧版本的预取记录和目录窗口在下一次访问时作废。内核通过同一挂载点的正常 VFS 操作维护名称和数据页缓存。多挂载命名空间或外部 SQL 并发修改不在一致性保证内。
 
+分层布局拟采用[方案 C](decisions/0002-single-node-read-sharing.md)。保留上述窗口失效规则，另在挂载内记录自基线起可能变化的继承对象。即使编译产物使预取窗口失效，未变的源码仍有机会加入其他会话的在途读取。[单机执行契约](decisions/0003-single-node-runtime.md)规定操作顺序、交付和失败处理。当前挂载进程各自执行查询，尚无跨挂载合并。
+
 语句执行期间断连，当前请求失败，连接池可为后续请求替换失效连接。[OceanSeek 的提交回调](../src/observer/mysql/ob_mysql_end_trans_cb.cpp#L146-L167) 在事务结果产生后发送响应，断连时仍可能已经提交。[事务服务](../src/storage/tx/ob_trans_service_v4.cpp#L470-L491) 也区分提交超时与未知结果。客户端尝试回滚不能证明旧事务未提交。若 COMMIT 返回错误，挂载进程立即退出，关闭该卷的 FUSE 连接，防止内核沿用旧 EOF 覆盖已提交的追加内容。恢复时关闭旧句柄、卸载、重挂，核对所有在途操作。该策略也会中断同卷其他请求。
 
 ### 写入与快照
@@ -281,6 +283,8 @@ WHERE session_id = CONNECTION_ID();
 ## 8. 验收与待讨论事项
 
 按 [#15 的评测顺序](https://github.com/oceanbase/oceanseek/issues/15) 先验证功能，再比较性能。
+
+[单机验收计划](ACCEPTANCE.md)沿用下列十项作为回归基线，另列分层变化记录、并发隔离、失效与恢复的验收条件。下列历史结果只覆盖当时的实现。
 
 | 验收组 | 独立场景 |
 |---|---|

@@ -2,6 +2,8 @@
 
 These are local [#15](https://github.com/oceanbase/oceanseek/issues/15) experiments.
 The organizers supply the ranking workload. No official score is implied.
+The [single-host acceptance plan](ACCEPTANCE.md) specifies future comparisons
+for shared reads. The measurements below predate cross-workspace read sharing.
 
 ## Reproduce the timing run
 

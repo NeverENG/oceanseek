@@ -5,8 +5,13 @@ The CLI supports import, fork, listing, writable Linux mounts, unmount and drop.
 The default layout uses native database forks. The experimental [layered layout](#shared-workspaces)
 lets many workspaces share one physical database.
 See [the current design and ten acceptance scenarios](DESIGN.md).
-[ADR 0001](decisions/0001-agent-workspace-runtime.md) records the target architecture
-for sharing a volume and execution resources across Agent workspaces.
+The [design vision](VISION.md) follows a group of agents starting from the same
+project version. [ADR 0001](decisions/0001-agent-workspace-runtime.md) describes
+the proposed single-database layout, resource budgets and cross-node handoff.
+[ADR 0002](decisions/0002-single-node-read-sharing.md) covers change tracking
+and shared reads. [ADR 0003](decisions/0003-single-node-runtime.md) defines
+operation ordering and resource ownership for the proposed single-host runtime.
+Mount workers currently execute reads independently.
 
 ```text
 workspace name  →  oceanfs_catalog.volumes  →  volume database
@@ -300,6 +305,9 @@ Earlier drafts left no marker for detached files, so this cleanup cannot
 identify those historical rows. Do not mix worker versions on a volume.
 
 ## Opt-in CLI tests
+
+The [single-host plan](ACCEPTANCE.md) separates these regression tests from
+the planned checks for shared reads across workspaces.
 
 Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names. Lifecycle tests delete their own volumes.
 Other tests may leave volumes for inspection. The first test also works against local MySQL 8.4.
