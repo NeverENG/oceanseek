@@ -1,8 +1,8 @@
-//! One-shot hints from ordered directory pages. Listing never loads file data.
+//! One-shot hints from ordered metadata queries. Listing never loads file data.
 //! The first read of a group fetches small siblings together, then each reply
 //! transfers its bytes to the Linux page cache.
-use crate::directory::{Entry, REGULAR};
-use crate::read::SMALL_FILE;
+use crate::directory::{Attributes, Entry, REGULAR};
+use crate::read::{SMALL_FILE, Siblings};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -28,6 +28,24 @@ impl Window {
             };
         }
         epoch == self.epoch
+    }
+
+    fn group(&mut self, files: impl Iterator<Item = (u64, Attributes)>) {
+        let mut ids = files.filter_map(|(id, attr)| {
+            (1..=u64::from(SMALL_FILE))
+                .contains(&attr.size)
+                .then_some(id)
+        });
+        loop {
+            let group: Vec<_> = ids.by_ref().take(GROUP).collect();
+            if group.len() < 2 {
+                break;
+            }
+            if self.groups.len() == 32 {
+                self.groups.pop_front();
+            }
+            self.groups.push_back(group);
+        }
     }
 
     fn gap(&mut self, parent: u64, start: &[u8], end: &[u8]) {
@@ -58,24 +76,22 @@ impl Scan {
         {
             window.gap(parent, &[], &row.name);
         }
-        let mut ids = rows
-            .iter()
-            .filter(|row| {
-                row.kind == REGULAR
-                    && row
-                        .attributes
-                        .is_some_and(|a| (1..=u64::from(SMALL_FILE)).contains(&a.size))
-            })
-            .map(|row| row.file_id);
-        loop {
-            let group: Vec<_> = ids.by_ref().take(GROUP).collect();
-            if group.len() < 2 {
-                break;
-            }
-            if window.groups.len() == 32 {
-                window.groups.pop_front();
-            }
-            window.groups.push_back(group);
+        window.group(
+            rows.iter()
+                .filter(|row| row.kind == REGULAR)
+                .filter_map(|row| Some((row.file_id, row.attributes?))),
+        );
+    }
+
+    pub(super) fn siblings(&self, epoch: u64, siblings: &Siblings) {
+        let mut window = self.0.lock().unwrap();
+        if window.advance(epoch) {
+            window.group(
+                siblings
+                    .values()
+                    .filter(|node| node.attr.mode & 0o170000 == 0o100000)
+                    .map(|node| (node.id, node.attr)),
+            );
         }
     }
 
@@ -184,6 +200,26 @@ mod tests {
         assert_eq!(data.unwrap().len(), 4096);
         assert_eq!(scan.read(0, 2, |_| unreachable!()), Some(vec![255]));
         assert_eq!(scan.read(0, 2, |_| unreachable!()), None);
+    }
+
+    #[test]
+    fn range_handoff_preserves_name_order_and_skips_non_regular_files() {
+        use crate::read::Node;
+
+        let scan = Scan::default();
+        let siblings = Siblings::from([
+            (b"a".to_vec(), Node::from((7, 0o100644, 4096, 0, 0))),
+            (b"b".to_vec(), Node::from((2, 0o120777, 12, 0, 0))),
+            (b"c".to_vec(), Node::from((3, 0o100644, 4097, 0, 0))),
+            (b"d".to_vec(), Node::from((4, 0o100755, 1, 0, 0))),
+        ]);
+        scan.siblings(1, &siblings);
+        let bytes = scan.read(1, 4, |ids| {
+            assert_eq!(ids, [7, 4]);
+            Some(vec![(4, vec![255]), (7, vec![1; 4096])])
+        });
+        assert_eq!(bytes, Some(vec![255]));
+        assert!(scan.read(2, 7, |_| unreachable!()).is_none());
     }
 
     #[test]

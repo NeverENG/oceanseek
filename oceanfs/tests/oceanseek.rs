@@ -244,6 +244,9 @@ fn writable_mount() -> Result<()> {
     fs::create_dir(&mount)?;
     fs::create_dir(&input)?;
     fs::write(input.join("base"), b"abcdef")?;
+    fs::create_dir(input.join("ordered"))?;
+    fs::write(input.join("ordered/a"), [1, 255])?;
+    fs::write(input.join("ordered/b"), b"old")?;
     fs::create_dir(input.join("scan"))?;
     fs::write(input.join("scan/a"), [0, 255])?;
     fs::write(input.join("scan/b"), [0x81; 4096])?;
@@ -251,6 +254,16 @@ fn writable_mount() -> Result<()> {
     fs::remove_dir_all(&input)?;
     run(&["mount", &name, point])?;
     let guard = Cleanup(point);
+
+    // Index refresh looks up a file and probes hidden names before readdir.
+    // A missing key must never alias the first sibling in its range.
+    let ordered = mount.join("ordered");
+    assert_eq!(fs::metadata(ordered.join("a"))?.len(), 2);
+    assert!(!ordered.join(".attributes").try_exists()?);
+    assert_eq!(fs::read(ordered.join("a"))?, [1, 255]);
+    fs::write(ordered.join("b"), b"new")?;
+    assert_eq!(fs::read(ordered.join("b"))?, b"new");
+    fs::remove_dir_all(ordered)?;
 
     // Reading a may fetch b. A later write must discard the undelivered
     // sibling and creating a hidden file must invalidate the negative range.

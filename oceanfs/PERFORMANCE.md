@@ -167,6 +167,76 @@ each). Consuming the iterator took 7.781 → 6.425 ms (9 → 8 executions).
 Verify all 4,096 names in order. A caller that closes the iterator without
 reading it pays for unused metadata. The preview never fetches file data.
 
+### Git index refresh before directory enumeration
+
+Use the same 384 tracked files and ten alternating pairs, comparing
+`0a019b93` with the lookup handoff. Import the committed repository
+including its original index. Run `git --no-optional-locks status --porcelain`
+on a new read-only mount per trial. For diagnosis only, set
+`GIT_TRACE2_PERF` to an absolute path outside the mount, inspect
+`refresh/sum_lstat` and `refresh/sum_scan`, and log each volume query.
+Exclude the mount's root stat. Time uninstrumented release builds.
+
+Git 2.49.1 [refreshes the index](https://github.com/git/git/blob/v2.49.1/builtin/commit.c#L1591-L1599)
+before scanning untracked paths. Its [stat comparison](https://github.com/git/git/blob/v2.49.1/statinfo.c#L63-L100)
+includes the inode. Compare `git ls-files --debug pkg1/mod1/src1` with
+`stat pkg1/mod1/src1` on the mount. For this file the indexed inode was
+6667 and the imported inode was 127 with matching size and timestamps.
+Both builds recorded 384 stats and 384 [content checks](https://github.com/git/git/blob/v2.49.1/read-cache.c#L1404-L1454).
+Later READDIRPLUS replies cannot supply those earlier reads.
+
+| Prepared executions | Before | After |
+|---|---:|---:|
+| Name probes | 442 | 345 |
+| Single file ranges | 392 | 12 |
+| Small-file batches | 0 | 95 |
+| Directory pages | 111 | 111 |
+| Dot pairs | 3 | 3 |
+| Total | 948 | 566 |
+
+The baseline probed `.gitattributes` 109 times. A common sequence was
+`LOOKUP src1`, [attribute lookup](https://github.com/git/git/blob/v2.49.1/attr.c#L1010-L1028),
+then `READ src1`. A missing attributes file still yields later keys in
+the ordered range. Keep those keys and use their IDs for demand reads.
+The 95 batches served 380 tracked files. The first directory had
+intervening lookups in other directories and used individual reads.
+
+On OceanSeek 4.6.3.1, `EXPLAIN EXTENDED` on the batch SELECT for
+IDs 127 through 130 showed TABLE GET with four point ranges on
+`files.id`. The [scan iterator](../src/storage/access/ob_table_scan_iterator.cpp#L279-L286)
+selects multi-get for multiple point keys. Execution counts measure
+prepared statements, not physical disk operations.
+
+| Fresh mount | Median ms before → after | Executions before → after |
+|---|---:|---:|
+| Git status | 192.077 → 146.106 | 948 → 566 |
+| Git status with `-uno` | 170.720 → 123.865 | 837 → 455 |
+| `rg -j4 needle` | 40.852 → 40.091 | 213 → 212 |
+| `rg --sort path needle` | 81.945 → 81.998 | 212 → 212 |
+| Random lstat | 127.203 → 120.150 | 255 → 255 |
+| Random full reads | 179.879 → 184.478 | 511 → 511 |
+
+Use the same 256 paths from the wide test for both random workloads.
+Random reads took 2.6% longer in this run. A broader prototype also
+grouped ordinary increasing lookups, saving two more Git executions
+but risking up to 15 unwanted sibling reads per sparse request.
+The selected version only hands off ranges triggered by hidden names.
+All 120 immediate repeats used zero prepared executions. Repeat Git
+medians were 17.922 and 17.518 ms. Linux [attribute validity](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/dir.c#L1300-L1346)
+and [KEEP_CACHE](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/file.c#L276-L280)
+let the kernel serve repeat work. A separate dirty fixture with staged,
+modified, deleted and untracked paths matched local Git output on both builds.
+
+#### Let Git persist a refreshed index
+
+As a separate control, run `git status --porcelain` once on a writable
+mount of the clean fixture, allowing Git to refresh its index. Unmount
+and repeat the read-only benchmark for ten pairs. Trace2 now reported
+384 stats and zero content checks. Fresh-mount medians were 102.350 ms
+and 455 executions before, 102.024 ms and 453 executions after. This
+improvement comes mainly from Git's refreshed stat data. OceanFS does
+not edit the index or change Git's validation settings.
+
 ## Storage experiment
 
 Measure the physical IDs referenced by the four volume databases on one

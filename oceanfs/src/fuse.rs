@@ -244,36 +244,44 @@ impl OceanFs {
         if self.scan.missing(epoch, parent, name) {
             return Err(Errno::ENOENT);
         }
-        if name.starts_with(b".")
-            && let Some(node) = self.lookup_preview(epoch, parent, name)?
-        {
+        let hidden = name.starts_with(b".");
+        if hidden && let Some(node) = self.lookup_preview(epoch, parent, name)? {
             return Ok(node);
         }
+        // Index-driven walks can probe a hidden attributes file between
+        // stat and read. The ordered range then includes the pending files.
         let prefetch = {
             let mut window = self.lookups.lock().unwrap();
             if window.epoch == epoch && window.parent == parent {
                 if let Some(hit) = window.siblings.remove(name) {
                     return Ok(hit);
                 }
-                window.previous.as_slice() < name
+                window.previous.as_slice() < name || (hidden && !window.previous.starts_with(b"."))
             } else {
                 false
             }
         };
         let mut siblings = self.session.probe(parent, name, prefetch)?;
-        let Some(node) = siblings.remove(name) else {
+        // An increasing pair of random stats is not a content scan.
+        if hidden && prefetch {
+            self.scan.siblings(epoch, &siblings);
+        }
+        let node = siblings.remove(name);
+        if node.is_none() {
             if let Some((next, _)) = siblings.first_key_value() {
                 self.scan.gap(epoch, parent, name, next);
             }
-            return Err(Errno::ENOENT);
-        };
+            if !prefetch || siblings.is_empty() {
+                return Err(Errno::ENOENT);
+            }
+        }
         *self.lookups.lock().unwrap() = LookupWindow {
             epoch,
             parent,
             previous: name.to_vec(),
             siblings,
         };
-        Ok(node)
+        node.ok_or(Errno::ENOENT)
     }
 
     fn new_entry(
