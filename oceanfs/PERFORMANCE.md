@@ -284,6 +284,33 @@ checks both results against local ripgrep and emits raw timings in ns.
 python3 tests/scan.py ./repo walk ./before ./after --pairs 24 > scans.csv
 ```
 
+## Namespace and object boundaries
+
+Compare `4f2a5b56` with `38bd105b` in the same Linux arm64 VM on OceanSeek
+4.6.3.1. Import the 384-file Git fixture once. Alternate the two binaries
+over six pairs per operation, mounting fresh each time. Sample the tenant's
+`ps execute count` immediately before and after each operation. All pairs
+returned identical output and counts. This counter excludes mount setup and
+does not measure every network packet or transaction command.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Stat a file two directories below the root | 3 | 3 |
+| `ls -R` | 110 | 110 |
+| `rg --sort path needle .` | 212 | 212 |
+| `git --no-optional-locks status --porcelain` | 566 | 566 |
+| Create, write, append, patch, truncate, rename, unlink and read via the open descriptor | 29 | 29 |
+
+For the writable case, create an unbuffered file, write `abc` then `def`,
+overwrite byte 1 with `Z`, and truncate to five bytes. After rename and
+unlink, verify that the descriptor still reads `aZcde`. The other four
+cases use read-only mounts.
+
+An immediate remount once encountered a draining worker. The paired run
+allowed 200 ms after unmount, outside measurement. After adding bounded
+worker acquisition, all five cases passed twelve more times each without
+a delay between mounts, with the same counts.
+
 ## Transaction fault injection
 
 On Linux arm64 6.12 and OceanSeek 4.6.3.1, [faults.py](tests/faults.py)

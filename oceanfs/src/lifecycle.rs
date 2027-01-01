@@ -47,16 +47,26 @@ impl Guard {
 
     // A lazy unmount can hide a live worker from mountinfo. Keep a second
     // binding through the last request without blocking ordinary unmount.
-    fn claim_worker(&self) -> Result<UnixListener> {
+    async fn claim_worker(&self) -> Result<UnixListener> {
         let key = format!("oceanfs-worker-{}", self.volume.database());
-        UnixListener::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
-            .context("volume still has a live worker")
+        let address = SocketAddr::from_abstract_name(key.as_bytes())?;
+        // umount can return just before the last FUSE thread exits. Keep the
+        // volume guard and acquire the binding itself, never just probe it.
+        for ms in [1, 2, 4, 8, 16, 32] {
+            match UnixListener::bind_addr(&address) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                result => return Ok(result?),
+            }
+        }
+        UnixListener::bind_addr(&address).context("volume still has a live worker")
     }
 
     /// Claim the volume before removing rows inherited from a dead session.
     /// The caller keeps this binding until the FUSE worker has drained.
     pub async fn prepare_mount(&self, db: &mut Conn) -> Result<UnixListener> {
-        let worker = self.claim_worker()?;
+        let worker = self.claim_worker().await?;
         self.volume.namespace().reap_detached(db).await?;
         Ok(worker)
     }
@@ -68,7 +78,7 @@ impl Guard {
             !crate::mountinfo::active()?.contains_key(&self.volume),
             "workspace is mounted"
         );
-        let _worker = self.claim_worker()?;
+        let _worker = self.claim_worker().await?;
         let id = self.volume.0.as_slice();
         let mut tx = db.start_transaction(TxOpts::default()).await?;
         let binding: Option<Option<Vec<u8>>> = tx
@@ -138,5 +148,33 @@ pub async fn candidates(db: &mut Conn) -> Result<Vec<(Volume, bool)>> {
     {
         Err(mysql_async::Error::Server(e)) if matches!(e.code, 1049 | 1146) => Ok(Vec::new()),
         result => Ok(result?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_handoff_requires_exclusive_ownership() -> Result<()> {
+        let guard = Guard::lock(Volume(rand::random()))?;
+        let old = guard.claim_worker().await?;
+        let (next, ()) = tokio::join!(
+            biased;
+            guard.claim_worker(),
+            async {
+                tokio::task::yield_now().await;
+                drop(old);
+            }
+        );
+        let live = next?;
+        let error = guard.claim_worker().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        drop(live);
+        guard.claim_worker().await?;
+        Ok(())
     }
 }
