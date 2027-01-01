@@ -1,8 +1,10 @@
 # OceanFS
 
 A Linux workspace filesystem for [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15).
-The CLI supports import, native database fork, listing, writable Linux mounts, unmount and drop. See [the design](DESIGN.md)
-for the target architecture and the ten acceptance scenarios.
+The CLI supports import, native database fork, listing, writable Linux mounts, unmount and drop.
+See [the current design and ten acceptance scenarios](DESIGN.md).
+[ADR 0001](decisions/0001-agent-workspace-runtime.md) records the target architecture
+for sharing a volume and execution resources across Agent workspaces.
 
 ```text
 workspace name  →  oceanfs_catalog.volumes  →  volume database

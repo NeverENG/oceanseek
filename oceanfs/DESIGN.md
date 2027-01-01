@@ -1,8 +1,8 @@
 # OceanFS 设计
 
-目标架构，当前实现范围见 [README](README.md) · 面向单机 Linux 上的 Agent 工作空间 · 对应 [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15)
+本文记录[当前实现](README.md)与 [OceanSeek #15](https://github.com/oceanbase/oceanseek/issues/15) 的验收路径。多工作空间共享物理卷与 M:N 调度的目标架构见 [ADR 0001](decisions/0001-agent-workspace-runtime.md)。
 
-**一个工作空间名指向一个 OceanSeek 数据库，每个分支由原生 `FORK DATABASE` 创建。** Agent 调度器通过六个命令管理工作空间，Agent 里的 Git、编辑器和编译器通过挂载目录访问文件。导入完成后，移走原始目录、停止服务或更换挂载点都不影响已提交的文件。
+**当前版本中，一个工作空间名指向一个 OceanSeek 数据库，每个分支由原生 `FORK DATABASE` 创建。** Agent 调度器通过六个命令管理工作空间，Agent 里的 Git、编辑器和编译器通过挂载目录访问文件。导入完成后，移走原始目录、停止服务或更换挂载点都不影响已提交的文件。
 
 当前版本已实现导入、分叉、读写挂载、列举、卸载、删除和按卷 ID 回收。原生分叉、LOB 追加与读写挂载已在 Linux 6.12 和 OceanSeek 4.6.3.1 上验证。源码依据为 OceanSeek `55843803`。
 
