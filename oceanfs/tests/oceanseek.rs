@@ -1,7 +1,7 @@
 //! Opt-in CLI checks. Use a disposable tenant. Volumes are left for inspection.
 use anyhow::{Result, ensure};
 use mysql_async::{Conn, Opts, prelude::Queryable};
-use oceanfs::{catalog, directory::Directory, volume::ROOT};
+use oceanfs::{catalog, namespace::Directory, volume::ROOT};
 use std::{
     fs,
     os::unix::{fs::symlink, net::UnixListener},
@@ -584,7 +584,22 @@ fn fork_while_mounted() -> Result<()> {
     ensure!(fs::read(log)? == parent_bytes, "child changed parent bytes");
     snapshot[offset..offset + patch.len()].copy_from_slice(&patch);
     snapshot.truncate(snapshot.len() - 3);
-    ensure!(fs::read(copy)? == snapshot, "child edits did not persist");
+    ensure!(fs::read(&copy)? == snapshot, "child edits did not persist");
+
+    // A modified child is itself a baseline. Its existing object survives
+    // under the old name in the grandchild even after a rename and overwrite.
+    let grandchild = format!("{child}-child");
+    run(&["fork", &child, &grandchild])?;
+    let renamed = trial.join("renamed");
+    fs::rename(&copy, &renamed)?;
+    fs::write(&renamed, b"new")?;
+    let leaf = temp.path().join("leaf");
+    fs::create_dir(&leaf)?;
+    let leaf_path = leaf.to_str().unwrap();
+    run(&["mount", &grandchild, leaf_path])?;
+    let _leaf = Cleanup(leaf_path);
+    assert_eq!(fs::read(leaf.join("log"))?, snapshot);
+    assert!(!leaf.join("renamed").try_exists()?);
     Ok(())
 }
 

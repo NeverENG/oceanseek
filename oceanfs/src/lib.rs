@@ -1,14 +1,14 @@
 //! OceanFS storage primitives. A mounted session resolves its workspace once.
 pub mod catalog;
-pub mod directory;
 #[cfg(target_os = "linux")]
 pub mod fuse;
 mod import;
-pub mod read;
+pub mod namespace;
+pub mod object;
 pub mod volume;
 mod workspace;
 
-pub use workspace::{Source, create};
+pub use workspace::Import;
 
 #[cfg(target_os = "linux")]
 mod session;

@@ -8,9 +8,8 @@ use mysql_async::{Conn, Opts};
 #[cfg(target_os = "linux")]
 use oceanfs::lifecycle::{self, Guard};
 use oceanfs::{
-    Source,
+    Import,
     catalog::{self, Workspace},
-    create,
 };
 use serde_json::json;
 use std::{path::PathBuf, process::ExitCode};
@@ -98,23 +97,20 @@ async fn run(command: Command) -> Result<()> {
             workspace,
             direct,
         } => {
-            let (mut db, source) = if direct {
+            let (mut db, method) = if direct {
                 // LOCAL INFILE needs the TCP packet reader, unavailable on the Unix listener.
                 let opts = options()?;
                 anyhow::ensure!(opts.socket().is_none(), "direct import requires TCP");
                 let opts = mysql_async::OptsBuilder::from_opts(opts).prefer_socket(false);
-                (Conn::new(opts).await?, Source::Direct(&input))
+                (Conn::new(opts).await?, Import::Direct)
             } else {
-                (connect().await?, Source::Tree(&input))
+                (connect().await?, Import::Batched)
             };
-            create(&mut db, &workspace, source).await?;
+            workspace.import(&mut db, &input, method).await?;
         }
         Command::Fork { source, target } => {
             let mut db = connect().await?;
-            let parent = catalog::resolve(&mut db, &source)
-                .await?
-                .with_context(|| format!("unknown workspace: {}", source.as_str()))?;
-            create(&mut db, &target, Source::Branch(parent)).await?;
+            source.fork(&mut db, &target).await?;
         }
         Command::List => {
             #[cfg(target_os = "linux")]

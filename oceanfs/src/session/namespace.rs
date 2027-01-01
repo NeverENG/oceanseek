@@ -2,8 +2,8 @@
 //! One writable session allocates inode numbers monotonically within a volume.
 use super::{Failure, Result, VolumeSession, nanos};
 use crate::{
-    directory::{Attributes, DIRECTORY, REGULAR, SYMLINK},
-    read::Node,
+    namespace::{DIRECTORY, REGULAR, SYMLINK},
+    object::{Attributes, Object},
 };
 use mysql_async::{Transaction, prelude::Queryable};
 use nix::errno::Errno;
@@ -133,7 +133,7 @@ impl VolumeSession {
         Ok(())
     }
 
-    pub(crate) fn insert(&self, key: Name<'_>, mode: u16, link: Option<&[u8]>) -> Result<Node> {
+    pub(crate) fn insert(&self, key: Name<'_>, mode: u16, link: Option<&[u8]>) -> Result<Object> {
         let db = self.volume.database();
         let id = self.next_inode.fetch_add(1, Ordering::Relaxed);
         let (parent, name) = key;
@@ -157,7 +157,7 @@ impl VolumeSession {
             tx.exec_drop(insert_file, (id, parent_id, mode, size, now, now, content))
                 .await?;
             touch(tx, &db, parent, now).await?;
-            Ok(Node {
+            Ok(Object {
                 id,
                 attr: Attributes {
                     mode,

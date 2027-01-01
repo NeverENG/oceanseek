@@ -1,6 +1,6 @@
 //! Plan edits from locked attributes without reading the old file body.
 use super::{Failure, Result, VolumeSession, nanos};
-use crate::{directory::Attributes, read::Node};
+use crate::object::{Attributes, Object};
 use mysql_async::{Transaction, prelude::Queryable};
 use nix::errno::Errno;
 use std::time::SystemTime;
@@ -98,7 +98,7 @@ impl<'a> Edit<'a> {
 }
 
 impl VolumeSession {
-    pub(crate) fn edit(&self, id: u64, edit: Edit<'_>) -> Result<Node> {
+    pub(crate) fn edit(&self, id: u64, edit: Edit<'_>) -> Result<Object> {
         let table = format!("{}.files", self.volume.database());
         self.transaction(async |tx| {
             let row: Option<(u16, u64, i64, i64)> = tx
@@ -109,19 +109,13 @@ impl VolumeSession {
                     (id,),
                 )
                 .await?;
-            let (mode, size, mtime_ns, ctime_ns) = row.ok_or(Failure(Errno::ENOENT))?;
-            let mut attr = Attributes {
-                mode,
-                size,
-                mtime_ns,
-                ctime_ns,
-            };
-            let now = nanos(SystemTime::now())?.max(ctime_ns.saturating_add(1));
+            let mut attr = Attributes::from(row.ok_or(Failure(Errno::ENOENT))?);
+            let now = nanos(SystemTime::now())?.max(attr.ctime_ns.saturating_add(1));
             let change = edit.plan(&mut attr, now)?;
             change
                 .apply(tx, &table, id, &attr, self.native_append)
                 .await?;
-            Ok(Node { id, attr })
+            Ok(Object { id, attr })
         })
     }
 }

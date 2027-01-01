@@ -1,6 +1,8 @@
-//! Bounded keyset scan for an open directory. Linux can resume inside
-//! the last reply when getdents() consumed only a prefix of its records.
-use crate::volume::Volume;
+//! Resolve names and enumerate directories without loading file contents.
+use crate::{
+    object::{Attributes, Object},
+    volume::Volume,
+};
 use mysql_async::{Result, prelude::Queryable};
 
 const BATCH: usize = 512;
@@ -10,12 +12,63 @@ pub(crate) const REGULAR: u8 = 1;
 pub(crate) const DIRECTORY: u8 = 2;
 pub(crate) const SYMLINK: u8 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Attributes {
-    pub mode: u16,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub ctime_ns: i64,
+pub type Siblings = std::collections::BTreeMap<Vec<u8>, Object>;
+
+impl Volume {
+    /// Probe one name or include the next few siblings for an ordered stat walk.
+    /// A range can start *after* a missing key. Always match the requested bytes.
+    pub async fn lookup(
+        self,
+        db: &mut impl Queryable,
+        parent: u64,
+        name: &[u8],
+        prefetch: bool,
+    ) -> Result<Option<(Object, Siblings)>> {
+        let mut siblings = self.probe(db, parent, name, prefetch).await?;
+        Ok(siblings.remove(name).map(|hit| (hit, siblings)))
+    }
+
+    /// Retain the next key on a miss so the caller can prove an empty range.
+    pub(crate) async fn probe(
+        self,
+        db: &mut impl Queryable,
+        parent: u64,
+        name: &[u8],
+        prefetch: bool,
+    ) -> Result<Siblings> {
+        let schema = self.database();
+        let limit = if prefetch { 64 } else { 1 };
+        let sql = format!(
+            "SELECT e.name,f.id,f.mode,f.size,f.mtime_ns,f.ctime_ns
+            FROM {schema}.entries e JOIN {schema}.files f ON f.id=e.file_id
+            WHERE e.parent_id=? AND e.name >= ? ORDER BY e.name LIMIT {limit}"
+        );
+        let rows = db
+            .exec_map(
+                sql,
+                (parent, name),
+                |(name, id, mode, size, mtime, ctime)| {
+                    (name, Object::from((id, mode, size, mtime, ctime)))
+                },
+            )
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Resolve both synthetic directory entries together, including root's self-link.
+    pub async fn dots(self, db: &mut impl Queryable, id: u64) -> Result<Option<[Object; 2]>> {
+        let schema = self.database();
+        let sql = format!(
+            "SELECT d.id,d.mode,d.size,d.mtime_ns,d.ctime_ns,
+                                   p.id,p.mode,p.size,p.mtime_ns,p.ctime_ns
+            FROM {schema}.files d JOIN {schema}.files p ON p.id=d.parent_id WHERE d.id=?"
+        );
+        type Pair = (u64, u16, u64, i64, i64, u64, u16, u64, i64, i64);
+        let pair: Option<Pair> = db.exec_first(sql, (id,)).await?;
+        Ok(pair.map(|(id, m, s, t, c, p, pm, ps, pt, pc)| {
+            [(id, m, s, t, c).into(), (p, pm, ps, pt, pc).into()]
+        }))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -149,12 +202,7 @@ impl Directory {
                     name,
                     file_id,
                     kind,
-                    attributes: Some(Attributes {
-                        mode,
-                        size,
-                        mtime_ns,
-                        ctime_ns,
-                    }),
+                    attributes: Some((mode, size, mtime_ns, ctime_ns).into()),
                 },
             )
             .await?

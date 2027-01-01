@@ -5,8 +5,8 @@ mod namespace;
 mod write;
 
 use crate::{
-    directory::{Directory, Entry},
-    read::{Node, Siblings},
+    namespace::{Directory, Entry, Siblings},
+    object::Object,
     volume::Volume,
 };
 use futures_util::FutureExt;
@@ -150,12 +150,12 @@ impl VolumeSession {
             .ok_or(Failure(Errno::ENOENT))
     }
 
-    pub(crate) fn stat(&self, id: u64) -> Result<Node> {
+    pub(crate) fn stat(&self, id: u64) -> Result<Object> {
         self.request(async |db| self.volume.stat(db, id).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
-    pub(crate) fn dots(&self, id: u64) -> Result<[Node; 2]> {
+    pub(crate) fn dots(&self, id: u64) -> Result<[Object; 2]> {
         self.request(async |db| self.volume.dots(db, id).await)?
             .ok_or(Failure(Errno::ENOENT))
     }

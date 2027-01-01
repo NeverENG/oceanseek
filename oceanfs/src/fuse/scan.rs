@@ -1,8 +1,8 @@
 //! One-shot hints from ordered metadata queries. Listing never loads file data.
 //! The first read of a group fetches small siblings together, then each reply
 //! transfers its bytes to the Linux page cache.
-use crate::directory::{Attributes, DIRECTORY, Entry, REGULAR};
-use crate::read::{Node, SMALL_FILE, Siblings};
+use crate::namespace::{DIRECTORY, Entry, REGULAR, Siblings};
+use crate::object::{Attributes, Object, SMALL_FILE};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -15,7 +15,7 @@ pub(super) struct Scan(Mutex<Window>);
 #[derive(Default)]
 struct Window {
     epoch: u64,
-    dots: HashMap<u64, [Node; 2]>,
+    dots: HashMap<u64, [Object; 2]>,
     gaps: HashMap<u64, std::ops::Range<Vec<u8>>>,
     groups: VecDeque<Vec<u64>>,
     ready: HashMap<u64, Vec<u8>>,
@@ -67,7 +67,7 @@ impl Scan {
         }
     }
 
-    pub(super) fn take_dots(&self, epoch: u64, id: u64) -> Option<[Node; 2]> {
+    pub(super) fn take_dots(&self, epoch: u64, id: u64) -> Option<[Object; 2]> {
         let mut window = self.0.lock().unwrap();
         if window.epoch != epoch {
             return None;
@@ -79,7 +79,7 @@ impl Scan {
         &self,
         epoch: u64,
         parent: u64,
-        directory: Option<Node>,
+        directory: Option<Object>,
         start: u64,
         rows: &[Entry],
     ) {
@@ -102,7 +102,7 @@ impl Scan {
                     if window.dots.len() == DIRECTORIES {
                         window.dots.clear();
                     }
-                    let child = Node {
+                    let child = Object {
                         id: row.file_id,
                         attr,
                     };
@@ -174,7 +174,7 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::directory::{Attributes, SYMLINK};
+    use crate::namespace::SYMLINK;
 
     fn file(id: u64, size: u64) -> Entry {
         Entry {
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn directory_hints_are_single_use_and_cannot_cross_a_rename() {
         let scan = Scan::default();
-        let parent = |id| Some(Node::from((id, 0o40755, 0, 0, 0)));
+        let parent = |id| Some(Object::from((id, 0o40755, 0, 0, 0)));
         let mut rows = [file(3, 0), file(4, 1)];
         rows[0].kind = DIRECTORY;
         scan.observe(0, 1, parent(1), 0, &rows);
@@ -255,10 +255,10 @@ mod tests {
     fn range_handoff_preserves_name_order_and_skips_non_regular_files() {
         let scan = Scan::default();
         let siblings = Siblings::from([
-            (b"a".to_vec(), Node::from((7, 0o100644, 4096, 0, 0))),
-            (b"b".to_vec(), Node::from((2, 0o120777, 12, 0, 0))),
-            (b"c".to_vec(), Node::from((3, 0o100644, 4097, 0, 0))),
-            (b"d".to_vec(), Node::from((4, 0o100755, 1, 0, 0))),
+            (b"a".to_vec(), Object::from((7, 0o100644, 4096, 0, 0))),
+            (b"b".to_vec(), Object::from((2, 0o120777, 12, 0, 0))),
+            (b"c".to_vec(), Object::from((3, 0o100644, 4097, 0, 0))),
+            (b"d".to_vec(), Object::from((4, 0o100755, 1, 0, 0))),
         ]);
         scan.siblings(1, &siblings);
         let bytes = scan.read(1, 4, |ids| {

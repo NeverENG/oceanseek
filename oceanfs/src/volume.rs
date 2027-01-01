@@ -131,12 +131,24 @@ impl Volume {
     }
 
     pub(crate) async fn fork_to(self, db: &mut impl Queryable, target: Volume) -> Result<()> {
-        db.query_drop(format!(
-            "FORK DATABASE {} TO {}",
-            self.database(),
-            target.database()
-        ))
-        .await
+        let sql = format!("FORK DATABASE {} TO {}", self.database(), target.database());
+        // ObDDLService checks this conflict before creating the destination.
+        // A readable branch can still be finalizing. Never replay a lost ACK
+        // or a different 4179 (e.g. a concurrency limit).
+        const UNFINISHED: &str = "fork from an unfinished fork destination is not allowed";
+        // Two minutes of backoff, capped at five seconds between attempts.
+        let mut delays = (1..5).chain(std::iter::repeat_n(5, 22));
+        loop {
+            match db.query_drop(&sql).await {
+                Err(mysql_async::Error::Server(e)) if e.code == 4179 && e.message == UNFINISHED => {
+                    let Some(seconds) = delays.next() else {
+                        return Err(e.into());
+                    };
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                }
+                result => return result,
+            }
+        }
     }
 }
 

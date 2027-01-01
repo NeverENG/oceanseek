@@ -53,7 +53,7 @@ Expected output on a fresh tenant
 | Command | Current behavior |
 | --- | --- |
 | `oceanfs import ./input main` | Load a read-only directory tree and publish the volume |
-| `oceanfs fork main trial` | Execute one native fork and publish after a root probe |
+| `oceanfs fork main trial` | Create a native branch and publish after a root probe |
 | `oceanfs list` | Print published names and current mount paths in binary name order |
 | `oceanfs mount main ./work` | Start a writable Linux FUSE session. Use `--read-only` for inspection |
 | `oceanfs unmount ./work` | Unmount without removing the volume |
@@ -99,6 +99,12 @@ tracks mounts and releases the per-volume abstract socket on process exit.
 The catalog tracks a fork's source until the target is published or reclaimed.
 Distinct forks can build concurrently. The unique workspace key arbitrates
 competing names. A rejected build may leave an unpublished volume.
+
+A new branch can serve files before OceanSeek allows it to be forked again.
+Only the explicit unfinished-destination rejection (4179) triggers a retry,
+using the same target ID and up to two minutes of backoff. The snapshot
+is taken when OceanSeek accepts the fork. Writes during the wait may be
+included. A lost DDL response is never retried.
 
 `drop` refuses mounted volumes and volumes with a pending fork. Unmount first,
 including after a mount worker has died. Once the name is retired, a new

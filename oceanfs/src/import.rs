@@ -1,7 +1,7 @@
 //! Import a read-only Unix tree into an unpublished volume. Each statement
 //! may commit independently: a partial tree has no workspace name.
 use crate::{
-    directory::{DIRECTORY, REGULAR, SYMLINK},
+    namespace::{DIRECTORY, REGULAR, SYMLINK},
     volume::{ROOT, Volume},
 };
 use anyhow::{Context, Result, bail, ensure};

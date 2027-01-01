@@ -3,8 +3,8 @@
 mod scan;
 use crate::session::{self, Change, Edit, Mtime, VolumeSession};
 use crate::{
-    directory::{Attributes, DIRECTORY, Directory, REGULAR, SYMLINK},
-    read::{Node, SMALL_FILE, Siblings},
+    namespace::{DIRECTORY, Directory, REGULAR, SYMLINK, Siblings},
+    object::{Attributes, Object, SMALL_FILE},
 };
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -87,7 +87,7 @@ impl Owner {
 struct OpenDir {
     epoch: u64,
     cursor: Directory,
-    dots: Option<[Node; 2]>,
+    dots: Option<[Object; 2]>,
 }
 
 /// Parallel walkers open a directory, probe hidden names, then enumerate it.
@@ -181,7 +181,12 @@ impl OceanFs {
         }
     }
 
-    fn lookup_preview(&self, epoch: u64, parent: u64, name: &[u8]) -> Result<Option<Node>, Errno> {
+    fn lookup_preview(
+        &self,
+        epoch: u64,
+        parent: u64,
+        name: &[u8],
+    ) -> Result<Option<Object>, Errno> {
         let Some(handle) = self.dirs.lock().unwrap().pending(parent) else {
             return Ok(None);
         };
@@ -203,13 +208,13 @@ impl OceanFs {
             .iter()
             .find(|row| row.name == name)
             .ok_or(Errno::ENOENT)?;
-        Ok(Some(Node {
+        Ok(Some(Object {
             id: row.file_id,
             attr: row.attributes.ok_or(Errno::EIO)?,
         }))
     }
 
-    fn resolve(&self, parent: u64, name: &[u8]) -> Result<Node, Errno> {
+    fn resolve(&self, parent: u64, name: &[u8]) -> Result<Object, Errno> {
         let epoch = self.session.epoch();
         if self.scan.missing(epoch, parent, name) {
             return Err(Errno::ENOENT);
@@ -274,7 +279,7 @@ impl OceanFs {
         }
     }
 
-    fn reply_attr(&self, node: session::Result<Node>, reply: ReplyAttr) {
+    fn reply_attr(&self, node: session::Result<Object>, reply: ReplyAttr) {
         match node {
             Ok(node) => {
                 let mut attr = self.owner.attr(node.id, &node.attr);
