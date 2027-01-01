@@ -86,17 +86,13 @@ impl Volume {
 
     pub(crate) async fn fork_to(self, db: &mut impl Queryable, target: Volume) -> Result<()> {
         let sql = format!("FORK DATABASE {} TO {}", self.database(), target.database());
-        // ObDDLService checks this conflict before creating the destination.
-        // A readable branch can still be finalizing. Never replay a lost ACK
-        // or a different 4179 (e.g. a concurrency limit).
-        const UNFINISHED: &str = "fork from an unfinished fork destination is not allowed";
         // Two minutes of backoff, capped at five seconds between attempts.
         let mut delays = (1..5).chain(std::iter::repeat_n(5, 22));
         loop {
             match db.query_drop(&sql).await {
-                Err(mysql_async::Error::Server(e)) if e.code == 4179 && e.message == UNFINISHED => {
+                Err(e) if unfinished_source(&e) => {
                     let Some(seconds) = delays.next() else {
-                        return Err(e.into());
+                        return Err(e);
                     };
                     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
                 }
@@ -106,9 +102,34 @@ impl Volume {
     }
 }
 
+// ObDDLService checks this conflict before creating the destination.
+// Neither a lost reply nor a different 4179 proves that no DDL ran.
+pub(crate) fn unfinished_source(error: &mysql_async::Error) -> bool {
+    matches!(error, mysql_async::Error::Server(e) if e.code == 4179
+        && e.message == "fork from an unfinished fork destination is not allowed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_pre_creation_rejection_allows_retry_and_cleanup() {
+        let error = |code, msg: &str| {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                state: "HY000".into(),
+                message: msg.into(),
+            })
+        };
+        let busy = "fork from an unfinished fork destination is not allowed";
+        assert!(unfinished_source(&error(4179, busy)));
+        assert!(!unfinished_source(&error(
+            4179,
+            "too many concurrent fork operations from the same source database are not allowed"
+        )));
+        assert!(!unfinished_source(&error(2013, busy)));
+    }
 
     #[test]
     fn sql_identifiers_are_fixed_width_and_byte_ordered() {

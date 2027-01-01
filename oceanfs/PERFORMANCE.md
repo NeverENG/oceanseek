@@ -618,6 +618,23 @@ one bounded queue per table and publication after both complete.
 Ordinary import stays the default. Use direct import when the template
 will be forked repeatedly and duplicate storage is expensive.
 
+## A rejected nested fork must not pin its source
+
+On OceanSeek 4.6.3.1, fork a new branch and immediately fork that branch
+again. To exercise exhaustion deterministically once the server rejects the
+request, use two disposable builds with the retry iterator empty. Require the
+exact unfinished-destination error 4179 in both runs. Count catalog rows with
+`source_id` equal to the new branch ID, then run `drop --defer` on that branch.
+
+| Build | Remaining references | Retire source |
+|---|---:|---|
+| `4d266258` | 1 | Blocked |
+| Conditional cleanup | 0 | Succeeded |
+
+Both builds reported the rejected fork to the caller. Only the test copies
+skipped the wait. This comparison exercises cleanup, not the duration of the
+normal retry window. A lost reply still requires explicit recovery.
+
 ## Why synchronous drop can take minutes
 
 1. The CLI commits name retirement before sending DDL. No database row

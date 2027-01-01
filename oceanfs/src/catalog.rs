@@ -65,6 +65,23 @@ pub(crate) async fn register(
     Ok(())
 }
 
+/// The caller still owns the target and every DDL attempt was rejected
+/// before creation. Never delete a published or retired registration.
+pub(crate) async fn cancel_rejected_fork(
+    db: &mut Conn,
+    target: Volume,
+    source: Volume,
+) -> anyhow::Result<()> {
+    db.exec_drop(
+        "DELETE FROM oceanfs_catalog.volumes WHERE volume_id=? AND source_id=?
+         AND workspace IS NULL AND retired_at IS NULL",
+        (target.0.as_slice(), source.0.as_slice()),
+    )
+    .await?;
+    anyhow::ensure!(db.affected_rows() == 1, "fork registration changed");
+    Ok(())
+}
+
 pub async fn resolve(db: &mut impl Queryable, name: &Workspace) -> Result<Option<Volume>> {
     let id: Option<[u8; 16]> = db
         .exec_first(

@@ -2,7 +2,7 @@
 use crate::{
     catalog::{self, Workspace},
     import,
-    volume::Volume,
+    volume::{Volume, unfinished_source},
 };
 use anyhow::{Context, Result, ensure};
 use mysql_async::Conn;
@@ -38,8 +38,15 @@ impl Workspace {
             .with_context(|| format!("unknown workspace: {}", self.as_str()))?;
         target
             .create(db, Some(parent), async |db, volume| {
-                parent.fork_to(db, volume).await?;
-                Ok(())
+                let result = parent.fork_to(db, volume).await;
+                if let Err(error) = &result
+                    && unfinished_source(error)
+                {
+                    catalog::cancel_rejected_fork(db, volume, parent)
+                        .await
+                        .with_context(|| format!("{error}; check recover for the pending fork"))?;
+                }
+                result.map_err(Into::into)
             })
             .await
     }

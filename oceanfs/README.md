@@ -104,7 +104,9 @@ A new branch can serve files before OceanSeek allows it to be forked again.
 Only the explicit unfinished-destination rejection (4179) triggers a retry,
 using the same target ID and up to two minutes of backoff. The snapshot
 is taken when OceanSeek accepts the fork. Writes during the wait may be
-included. A lost DDL response is never retried.
+included. If every attempt receives this rejection, OceanFS removes the
+unpublished registration to release its hold on the source. A lost DDL
+response leaves the registration for explicit recovery and is never retried.
 
 `drop` refuses mounted volumes and volumes with a pending fork. Unmount first,
 including after a mount worker has died. Once the name is retired, a new
