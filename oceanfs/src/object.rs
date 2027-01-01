@@ -1,6 +1,10 @@
 //! A file, directory or symlink is identified by its ID within a volume.
 //! Renaming it never changes that ID. Only explicit reads fetch content.
+#[cfg(target_os = "linux")]
+mod edit;
 use crate::volume::Volume;
+#[cfg(target_os = "linux")]
+pub(crate) use edit::{Edit, Mtime};
 use mysql_async::{Result, prelude::Queryable};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,7 +16,7 @@ pub struct Attributes {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Object {
+pub struct Metadata {
     pub id: u64,
     pub attr: Attributes,
 }
@@ -33,7 +37,7 @@ impl From<AttributeRow> for Attributes {
     }
 }
 
-impl From<(u64, u16, u64, i64, i64)> for Object {
+impl From<(u64, u16, u64, i64, i64)> for Metadata {
     fn from((id, mode, size, mtime, ctime): (u64, u16, u64, i64, i64)) -> Self {
         Self {
             id,
@@ -42,17 +46,35 @@ impl From<(u64, u16, u64, i64, i64)> for Object {
     }
 }
 
+/// A volume-local identity. Constructing it neither queries nor pins the inode.
+/// The session owns live references. IDs may be reused after a remount.
+#[derive(Clone, Copy)]
+pub struct Object {
+    volume: Volume,
+    id: u64,
+}
+
 impl Volume {
-    pub async fn stat(self, db: &mut impl Queryable, id: u64) -> Result<Option<Object>> {
-        let sql = format!(
-            "SELECT mode,size,mtime_ns,ctime_ns FROM {}.files WHERE id=?",
-            self.database()
-        );
-        let row: Option<AttributeRow> = db.exec_first(sql, (id,)).await?;
-        Ok(row.map(|attr| Object {
-            id,
-            attr: attr.into(),
-        }))
+    pub fn object(self, id: u64) -> Object {
+        Object { volume: self, id }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn writer_state(self, db: &mut impl Queryable) -> anyhow::Result<(u64, bool)> {
+        use anyhow::Context;
+        let (last, version): (u64, String) = db
+            .query_first(format!(
+                "SELECT MAX(id), VERSION() FROM {}.files",
+                self.database()
+            ))
+            .await?
+            .context("volume has no root")?;
+        // MariaDB is used for local FUSE tests. Never retry an ambiguous
+        // OceanSeek append through a different write path.
+        Ok((
+            last.checked_add(1).context("inode space exhausted")?,
+            !version.contains("MariaDB"),
+        ))
     }
 
     /// Recheck the size in SQL in case a sibling grew after enumeration.
@@ -70,11 +92,25 @@ impl Volume {
         );
         db.exec(sql, ids).await
     }
+}
+
+impl Object {
+    pub async fn stat(self, db: &mut impl Queryable) -> Result<Option<Metadata>> {
+        let id = self.id;
+        let sql = format!(
+            "SELECT mode,size,mtime_ns,ctime_ns FROM {}.files WHERE id=?",
+            self.volume.database()
+        );
+        let row: Option<AttributeRow> = db.exec_first(sql, (id,)).await?;
+        Ok(row.map(|attr| Metadata {
+            id,
+            attr: attr.into(),
+        }))
+    }
 
     pub async fn read(
         self,
         db: &mut impl Queryable,
-        id: u64,
         offset: u64,
         size: u32,
     ) -> Result<Option<Vec<u8>>> {
@@ -84,8 +120,8 @@ impl Volume {
         }
         let sql = format!(
             "SELECT SUBSTR(content,?,?) FROM {}.files WHERE id=? AND content IS NOT NULL",
-            self.database()
+            self.volume.database()
         );
-        db.exec_first(sql, (offset + 1, size, id)).await
+        db.exec_first(sql, (offset + 1, size, self.id)).await
     }
 }

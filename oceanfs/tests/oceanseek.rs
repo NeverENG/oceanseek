@@ -1,7 +1,7 @@
 //! Opt-in CLI checks. Use a disposable tenant. Volumes are left for inspection.
 use anyhow::{Result, ensure};
 use mysql_async::{Conn, Opts, prelude::Queryable};
-use oceanfs::{catalog, namespace::Directory, volume::ROOT};
+use oceanfs::{catalog, volume::ROOT};
 use std::{
     fs,
     os::unix::{fs::symlink, net::UnixListener},
@@ -54,18 +54,26 @@ async fn import_and_list() -> Result<()> {
     // A missing name inside a prefetched range must not alias the next sibling.
     assert!(
         volume
+            .namespace()
             .lookup(&mut db, ROOT, b"binars", true)
             .await?
             .is_none()
     );
     let (hit, siblings) = volume
+        .namespace()
         .lookup(&mut db, ROOT, b"binary", true)
         .await?
         .unwrap();
     assert_eq!(siblings.len(), 63);
-    assert_eq!(volume.read(&mut db, hit.id, 1, 10).await?, Some(vec![255]));
-    assert_eq!(volume.read(&mut db, hit.id, 2, 10).await?, Some(vec![]));
-    let mut dir = Directory::new(volume, ROOT);
+    assert_eq!(
+        volume.object(hit.id).read(&mut db, 1, 10).await?,
+        Some(vec![255])
+    );
+    assert_eq!(
+        volume.object(hit.id).read(&mut db, 2, 10).await?,
+        Some(vec![])
+    );
+    let mut dir = volume.namespace().directory(ROOT);
     let first = &dir.page(&mut db, 0, false).await?[0];
     assert_eq!(first.name, b"binary");
     assert!(first.attributes.is_none());
@@ -454,8 +462,17 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
     assert_eq!(fs::read_dir(work.path())?.count(), 1);
     let pin = open(&path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())?;
     let id = fstat(&pin)?.st_ino;
+    let object = volume.object(id);
     fs::remove_file(&path)?;
-    assert!(volume.stat(&mut db, id).await?.is_some());
+    assert!(
+        volume
+            .namespace()
+            .lookup(&mut db, ROOT, b"pinned", false)
+            .await?
+            .is_none()
+    );
+    assert_eq!(object.stat(&mut db).await?.unwrap().attr.size, 8);
+    assert_eq!(object.read(&mut db, 0, 8).await?.unwrap(), b"original");
     assert_eq!(
         fs::read(format!("/proc/self/fd/{}", pin.as_raw_fd()))?,
         b"original"
@@ -508,7 +525,7 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
         })?;
         for (id, tag) in [(old_id, b'A'), (new_id, b'B')] {
             assert_eq!(
-                volume.read(&mut db, id, 0, 2).await?,
+                volume.object(id).read(&mut db, 0, 2).await?,
                 Some(vec![tag, round])
             );
         }
@@ -659,7 +676,7 @@ async fn detached_file_recovery() -> Result<()> {
     let target = catalog::resolve(&mut db, &child.parse().unwrap())
         .await?
         .unwrap();
-    assert!(target.stat(&mut db, id).await?.is_none());
+    assert!(target.object(id).stat(&mut db).await?.is_none());
     assert!(markers(&mut db, target).await?.is_empty());
     run(&["mount", "--read-only", &child, branch])?;
     let _child = Cleanup(branch);
@@ -673,10 +690,10 @@ async fn detached_file_recovery() -> Result<()> {
     worker.wait()?;
     drop(open);
     drop(mounted);
-    assert!(source.stat(&mut db, id).await?.is_some());
+    assert!(source.object(id).stat(&mut db).await?.is_some());
     run(&["mount", &name, point])?;
     let _remount = Cleanup(point);
-    assert!(source.stat(&mut db, id).await?.is_none());
+    assert!(source.object(id).stat(&mut db).await?.is_none());
     assert!(markers(&mut db, source).await?.is_empty());
     assert_eq!(fs::read(&path)?, b"new");
 
@@ -690,7 +707,7 @@ async fn detached_file_recovery() -> Result<()> {
     assert_eq!(&bytes, b"new");
     drop(last);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while source.stat(&mut db, id).await?.is_some() {
+    while source.object(id).stat(&mut db).await?.is_some() {
         ensure!(Instant::now() < deadline, "final RELEASE left inode {id}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -750,7 +767,10 @@ async fn lifecycle_recovery() -> Result<()> {
     // A reused name must never redirect deferred reclamation.
     assert_eq!(run(&defer)?, format!("{}\n", parent.database()).as_bytes());
     assert!(catalog::resolve(&mut db, &workspace).await?.is_none());
-    assert_eq!(parent.read(&mut db, 2, 0, 4).await?, Some(b"base".to_vec()));
+    assert_eq!(
+        parent.object(2).read(&mut db, 0, 4).await?,
+        Some(b"base".to_vec())
+    );
     assert!(!catalog::publish(&mut db, parent, &workspace).await?);
     run(&import)?;
     let current = catalog::resolve(&mut db, &workspace).await?.unwrap();

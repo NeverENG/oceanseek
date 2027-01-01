@@ -1,10 +1,10 @@
 //! Linux adapter. File data stays in the kernel page cache. Changes commit
 //! synchronously and invalidate speculative reads before replying.
 mod scan;
-use crate::session::{self, Change, Edit, Mtime, VolumeSession};
+use crate::{VolumeSession, fs};
 use crate::{
-    namespace::{DIRECTORY, Directory, REGULAR, SYMLINK, Siblings},
-    object::{Attributes, Object, SMALL_FILE},
+    namespace::{Change, DIRECTORY, Directory, REGULAR, SYMLINK, Siblings},
+    object::{Attributes, Edit, Metadata, Mtime, SMALL_FILE},
 };
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -24,8 +24,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-impl From<session::Failure> for Errno {
-    fn from(error: session::Failure) -> Self {
+impl From<fs::Failure> for Errno {
+    fn from(error: fs::Failure) -> Self {
         Self::from_i32(error.0 as i32)
     }
 }
@@ -87,7 +87,7 @@ impl Owner {
 struct OpenDir {
     epoch: u64,
     cursor: Directory,
-    dots: Option<[Object; 2]>,
+    dots: Option<[Metadata; 2]>,
 }
 
 /// Parallel walkers open a directory, probe hidden names, then enumerate it.
@@ -186,7 +186,7 @@ impl OceanFs {
         epoch: u64,
         parent: u64,
         name: &[u8],
-    ) -> Result<Option<Object>, Errno> {
+    ) -> Result<Option<Metadata>, Errno> {
         let Some(handle) = self.dirs.lock().unwrap().pending(parent) else {
             return Ok(None);
         };
@@ -208,13 +208,13 @@ impl OceanFs {
             .iter()
             .find(|row| row.name == name)
             .ok_or(Errno::ENOENT)?;
-        Ok(Some(Object {
+        Ok(Some(Metadata {
             id: row.file_id,
             attr: row.attributes.ok_or(Errno::EIO)?,
         }))
     }
 
-    fn resolve(&self, parent: u64, name: &[u8]) -> Result<Object, Errno> {
+    fn resolve(&self, parent: u64, name: &[u8]) -> Result<Metadata, Errno> {
         let epoch = self.session.epoch();
         if self.scan.missing(epoch, parent, name) {
             return Err(Errno::ENOENT);
@@ -279,7 +279,7 @@ impl OceanFs {
         }
     }
 
-    fn reply_attr(&self, node: session::Result<Object>, reply: ReplyAttr) {
+    fn reply_attr(&self, node: fs::Result<Metadata>, reply: ReplyAttr) {
         match node {
             Ok(node) => {
                 let mut attr = self.owner.attr(node.id, &node.attr);
@@ -382,7 +382,7 @@ impl OceanFs {
     }
 }
 
-fn finish(reply: ReplyEmpty, result: session::Result<()>) {
+fn finish(reply: ReplyEmpty, result: fs::Result<()>) {
     match result {
         Ok(()) => reply.ok(),
         Err(error) => reply.error(error.into()),

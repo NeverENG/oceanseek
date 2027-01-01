@@ -1,9 +1,13 @@
-//! Resolve names and enumerate directories without loading file contents.
+//! Directory entries bind byte names to object IDs within one volume.
+#[cfg(target_os = "linux")]
+mod change;
 use crate::{
-    object::{Attributes, Object},
+    object::{Attributes, Metadata},
     volume::Volume,
 };
-use mysql_async::{Result, prelude::Queryable};
+#[cfg(target_os = "linux")]
+pub(crate) use change::{Change, Name};
+use mysql_async::{Conn, Result, prelude::Queryable};
 
 const BATCH: usize = 512;
 
@@ -12,9 +16,75 @@ pub(crate) const REGULAR: u8 = 1;
 pub(crate) const DIRECTORY: u8 = 2;
 pub(crate) const SYMLINK: u8 = 3;
 
-pub type Siblings = std::collections::BTreeMap<Vec<u8>, Object>;
+pub type Siblings = std::collections::BTreeMap<Vec<u8>, Metadata>;
+
+#[derive(Clone, Copy)]
+pub struct Namespace(Volume);
 
 impl Volume {
+    pub fn namespace(self) -> Namespace {
+        Namespace(self)
+    }
+}
+
+impl Namespace {
+    pub fn directory(self, parent: u64) -> Directory {
+        Directory {
+            volume: self.0,
+            parent,
+            start: 0,
+            after: Vec::new(),
+            rows: Vec::new(),
+            eof: false,
+        }
+    }
+
+    // Delete the marker and the object in one statement. Never delete by
+    // inode alone: after a remount the number may belong to a linked file.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn release_detached(self, db: &mut impl Queryable, id: u64) -> Result<()> {
+        let name = self.0.database();
+        db.exec_drop(
+            format!(
+                "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
+                     WHERE e.parent_id=0 AND e.name=? AND e.file_id=?"
+            ),
+            (id.to_be_bytes(), id),
+        )
+        .await
+    }
+
+    /// Only for an unpublished branch or an exclusively claimed mount.
+    /// A clean volume needs one empty primary-key range read and no DML.
+    pub(crate) async fn reap_detached(self, db: &mut Conn) -> anyhow::Result<()> {
+        let name = self.0.database();
+        const BATCH: usize = 64;
+        let scan = format!(
+            "SELECT name FROM {name}.entries WHERE parent_id=0 ORDER BY name LIMIT {BATCH}"
+        );
+        loop {
+            let keys: Vec<Vec<u8>> = db.query(&scan).await?;
+            let Some(last) = keys.last() else {
+                return Ok(());
+            };
+            db.exec_drop(
+                format!(
+                    "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
+                         WHERE e.parent_id=0 AND e.name<=? AND e.file_id>1"
+                ),
+                (last,),
+            )
+            .await?;
+            anyhow::ensure!(
+                db.affected_rows() == 2 * keys.len() as u64,
+                "inconsistent detached entries"
+            );
+            if keys.len() < BATCH {
+                return Ok(());
+            }
+        }
+    }
+
     /// Probe one name or include the next few siblings for an ordered stat walk.
     /// A range can start *after* a missing key. Always match the requested bytes.
     pub async fn lookup(
@@ -23,7 +93,7 @@ impl Volume {
         parent: u64,
         name: &[u8],
         prefetch: bool,
-    ) -> Result<Option<(Object, Siblings)>> {
+    ) -> Result<Option<(Metadata, Siblings)>> {
         let mut siblings = self.probe(db, parent, name, prefetch).await?;
         Ok(siblings.remove(name).map(|hit| (hit, siblings)))
     }
@@ -36,7 +106,7 @@ impl Volume {
         name: &[u8],
         prefetch: bool,
     ) -> Result<Siblings> {
-        let schema = self.database();
+        let schema = self.0.database();
         let limit = if prefetch { 64 } else { 1 };
         let sql = format!(
             "SELECT e.name,f.id,f.mode,f.size,f.mtime_ns,f.ctime_ns
@@ -48,7 +118,7 @@ impl Volume {
                 sql,
                 (parent, name),
                 |(name, id, mode, size, mtime, ctime)| {
-                    (name, Object::from((id, mode, size, mtime, ctime)))
+                    (name, Metadata::from((id, mode, size, mtime, ctime)))
                 },
             )
             .await?;
@@ -56,8 +126,8 @@ impl Volume {
     }
 
     /// Resolve both synthetic directory entries together, including root's self-link.
-    pub async fn dots(self, db: &mut impl Queryable, id: u64) -> Result<Option<[Object; 2]>> {
-        let schema = self.database();
+    pub async fn dots(self, db: &mut impl Queryable, id: u64) -> Result<Option<[Metadata; 2]>> {
+        let schema = self.0.database();
         let sql = format!(
             "SELECT d.id,d.mode,d.size,d.mtime_ns,d.ctime_ns,
                                    p.id,p.mode,p.size,p.mtime_ns,p.ctime_ns
@@ -89,17 +159,6 @@ pub struct Directory {
 }
 
 impl Directory {
-    pub fn new(volume: Volume, parent: u64) -> Self {
-        Self {
-            volume,
-            parent,
-            start: 0,
-            after: Vec::new(),
-            rows: Vec::new(),
-            eof: false,
-        }
-    }
-
     fn index(&self, offset: u64) -> Option<usize> {
         let index = offset.checked_sub(self.start)?;
         (index <= self.rows.len() as u64).then_some(index as usize)
@@ -256,7 +315,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn preview_covers_only_known_keys_until_eof() {
-        let mut dir = Directory::new(Volume([1; 16]), 1);
+        let mut dir = Volume([1; 16]).namespace().directory(1);
         assert!(dir.is_fresh());
         assert!(dir.covering_prefix(b".a").is_none());
         dir.rows.push(Entry {
@@ -284,7 +343,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn invalidation_keeps_the_last_consumed_name_including_at_page_boundaries() {
-        let mut dir = Directory::new(Volume([1; 16]), 1);
+        let mut dir = Volume([1; 16]).namespace().directory(1);
         dir.start = 512;
         dir.after = b"previous".to_vec();
         dir.eof = true;
@@ -310,7 +369,7 @@ mod tests {
 
     #[test]
     fn cookies_cover_replays_and_the_next_batch_boundary() {
-        let mut dir = Directory::new(Volume([1; 16]), 1);
+        let mut dir = Volume([1; 16]).namespace().directory(1);
         dir.start = 512;
         dir.rows.push(Entry {
             name: vec![0xff],

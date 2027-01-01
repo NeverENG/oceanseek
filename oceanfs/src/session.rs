@@ -1,18 +1,15 @@
 //! One mounted volume. Synchronous callers run on bounded worker threads.
 //! The session owns connections, transaction boundaries, open references and
 //! the metadata generation. Neither workspace names nor FUSE replies enter here.
-mod namespace;
-mod write;
 
 use crate::{
-    namespace::{Directory, Entry, Siblings},
-    object::Object,
+    fs::{Failure, Result},
+    namespace::{Change, Directory, Entry, Name, Siblings},
+    object::{Edit, Metadata},
     volume::Volume,
 };
 use futures_util::FutureExt;
-use mysql_async::{Conn, Pool, Transaction, TxOpts, prelude::Queryable};
-pub(crate) use namespace::Change;
-use namespace::References;
+use mysql_async::{Conn, Pool, Transaction, TxOpts};
 use nix::errno::Errno;
 use std::{
     collections::HashMap,
@@ -20,39 +17,17 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     runtime::Handle,
     time::{Instant, timeout_at},
 };
-pub(crate) use write::{Edit, Mtime};
 
-#[derive(Debug)]
-pub(crate) struct Failure(pub Errno);
-pub(crate) type Result<T> = std::result::Result<T, Failure>;
-
-impl From<mysql_async::Error> for Failure {
-    fn from(error: mysql_async::Error) -> Self {
-        let code = match error {
-            mysql_async::Error::Server(e) => match e.code {
-                1062 => Errno::EEXIST,
-                1114 => Errno::ENOSPC,
-                1153 | 1406 => Errno::EFBIG,
-                _ => Errno::EIO,
-            },
-            _ => Errno::EIO,
-        };
-        Self(code)
-    }
-}
-
-fn nanos(time: SystemTime) -> Result<i64> {
-    let ns = match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i128,
-        Err(e) => -(e.duration().as_nanos() as i128),
-    };
-    ns.try_into().map_err(|_| Failure(Errno::EINVAL))
+#[derive(Default)]
+struct References {
+    count: u64,
+    detached: bool,
 }
 
 /// Bound to one physical volume for the lifetime of a Linux mount.
@@ -79,24 +54,11 @@ impl VolumeSession {
         io_timeout: Duration,
         commit_failed: fn(Errno) -> !,
     ) -> anyhow::Result<Self> {
-        use anyhow::Context;
         let (next_inode, native_append) = if read_only {
             (0, false)
         } else {
             let mut db = pool.get_conn().await?;
-            let (last, version): (u64, String) = db
-                .query_first(format!(
-                    "SELECT MAX(id), VERSION() FROM {}.files",
-                    volume.database()
-                ))
-                .await?
-                .context("volume has no root")?;
-            // MariaDB is used for local FUSE tests. Never retry an ambiguous
-            // OceanSeek append through a different write path.
-            (
-                last.checked_add(1).context("inode space exhausted")?,
-                !version.contains("MariaDB"),
-            )
+            volume.writer_state(&mut db).await?
         };
         Ok(Self {
             read_only,
@@ -121,7 +83,7 @@ impl VolumeSession {
     }
 
     pub(crate) fn directory(&self, id: u64) -> Directory {
-        Directory::new(self.volume, id)
+        self.volume.namespace().directory(id)
     }
 
     pub(crate) fn preview(&self, cursor: &mut Directory) -> Result<()> {
@@ -138,7 +100,12 @@ impl VolumeSession {
     }
 
     pub(crate) fn probe(&self, parent: u64, name: &[u8], prefetch: bool) -> Result<Siblings> {
-        self.request(async |db| self.volume.probe(db, parent, name, prefetch).await)
+        self.request(async |db| {
+            self.volume
+                .namespace()
+                .probe(db, parent, name, prefetch)
+                .await
+        })
     }
 
     pub(crate) fn read_small(&self, ids: Vec<u64>) -> Result<Vec<(u64, Vec<u8>)>> {
@@ -146,18 +113,88 @@ impl VolumeSession {
     }
 
     pub(crate) fn read(&self, id: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
-        self.request(async |db| self.volume.read(db, id, offset, size).await)?
+        self.request(async |db| self.volume.object(id).read(db, offset, size).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
-    pub(crate) fn stat(&self, id: u64) -> Result<Object> {
-        self.request(async |db| self.volume.stat(db, id).await)?
+    pub(crate) fn stat(&self, id: u64) -> Result<Metadata> {
+        self.request(async |db| self.volume.object(id).stat(db).await)?
             .ok_or(Failure(Errno::ENOENT))
     }
 
-    pub(crate) fn dots(&self, id: u64) -> Result<[Object; 2]> {
-        self.request(async |db| self.volume.dots(db, id).await)?
+    pub(crate) fn dots(&self, id: u64) -> Result<[Metadata; 2]> {
+        self.request(async |db| self.volume.namespace().dots(db, id).await)?
             .ok_or(Failure(Errno::ENOENT))
+    }
+
+    // Both lookup references (including O_PATH) and open handles pin the
+    // object. FORGET and RELEASE can arrive in either order on worker threads.
+    pub(crate) fn pin(&self, ids: impl IntoIterator<Item = u64>) {
+        if !self.read_only {
+            let mut refs = self.refs.lock().unwrap();
+            for id in ids {
+                refs.entry(id).or_default().count += 1;
+            }
+        }
+    }
+
+    pub(crate) fn detached(&self, id: u64) -> bool {
+        !self.read_only
+            && self
+                .refs
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|r| r.detached)
+    }
+
+    pub(crate) fn unpin(&self, id: u64, count: u64) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut refs = self.refs.lock().unwrap();
+        let state = refs.get_mut(&id).ok_or(Failure(Errno::EBADF))?;
+        state.count = state.count.checked_sub(count).ok_or(Failure(Errno::EIO))?;
+        if state.count != 0 {
+            return Ok(());
+        }
+        let detached = state.detached;
+        refs.remove(&id);
+        drop(refs);
+        if detached {
+            self.transaction(async |tx| {
+                self.volume.namespace().release_detached(tx, id).await?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn edit(&self, id: u64, edit: Edit<'_>) -> Result<Metadata> {
+        let object = self.volume.object(id);
+        self.transaction(async |tx| object.edit(tx, edit, self.native_append).await)
+    }
+
+    pub(crate) fn insert(&self, key: Name<'_>, mode: u16, link: Option<&[u8]>) -> Result<Metadata> {
+        let id = self.next_inode.fetch_add(1, Ordering::Relaxed);
+        let namespace = self.volume.namespace();
+        self.transaction(async |tx| namespace.insert(tx, id, key, mode, link).await)
+    }
+
+    /// Also handles replacement. Hold the reference lock through commit so a
+    /// concurrent RELEASE cannot miss the transition to an unlinked object.
+    pub(crate) fn change_name(&self, key: Name<'_>, change: Change<'_>) -> Result<()> {
+        let mut refs = self.refs.lock().unwrap();
+        let removed = self.transaction(async |tx| {
+            self.volume
+                .namespace()
+                .change(tx, key, change, |id| refs.contains_key(&id))
+                .await
+        })?;
+        if let Some(state) = removed.and_then(|id| refs.get_mut(&id)) {
+            state.detached = true;
+        }
+        Ok(())
     }
 
     // Pool checkout and all SQL in one operation share a single deadline.

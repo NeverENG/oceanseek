@@ -57,7 +57,7 @@ impl Guard {
     /// The caller keeps this binding until the FUSE worker has drained.
     pub async fn prepare_mount(&self, db: &mut Conn) -> Result<UnixListener> {
         let worker = self.claim_worker()?;
-        self.volume.reap_detached(db).await?;
+        self.volume.namespace().reap_detached(db).await?;
         Ok(worker)
     }
 

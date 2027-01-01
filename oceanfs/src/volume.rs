@@ -51,52 +51,6 @@ impl Volume {
         .await
     }
 
-    // Delete the marker and the object in one statement. Never delete by
-    // inode alone: after a remount the number may belong to a linked file.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn release_detached(self, db: &mut impl Queryable, id: u64) -> Result<()> {
-        let name = self.database();
-        db.exec_drop(
-            format!(
-                "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
-                     WHERE e.parent_id=0 AND e.name=? AND e.file_id=?"
-            ),
-            (id.to_be_bytes(), id),
-        )
-        .await
-    }
-
-    /// Only for an unpublished branch or an exclusively claimed mount.
-    /// A clean volume needs one empty primary-key range read and no DML.
-    pub(crate) async fn reap_detached(self, db: &mut Conn) -> anyhow::Result<()> {
-        let name = self.database();
-        const BATCH: usize = 64;
-        let scan = format!(
-            "SELECT name FROM {name}.entries WHERE parent_id=0 ORDER BY name LIMIT {BATCH}"
-        );
-        loop {
-            let keys: Vec<Vec<u8>> = db.query(&scan).await?;
-            let Some(last) = keys.last() else {
-                return Ok(());
-            };
-            db.exec_drop(
-                format!(
-                    "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
-                         WHERE e.parent_id=0 AND e.name<=? AND e.file_id>1"
-                ),
-                (last,),
-            )
-            .await?;
-            anyhow::ensure!(
-                db.affected_rows() == 2 * keys.len() as u64,
-                "inconsistent detached entries"
-            );
-            if keys.len() < BATCH {
-                return Ok(());
-            }
-        }
-    }
-
     /// Fold the orphan probe into the root check so clean forks need no
     /// extra round trip. Retry visibility delays only, never DML or DDL.
     pub(crate) async fn prepare_for_publish(self, db: &mut Conn) -> anyhow::Result<()> {
@@ -113,7 +67,7 @@ impl Volume {
                 Ok(Some((mode, detached))) => {
                     anyhow::ensure!(mode & 0o170000 == 0o040000, "invalid root directory");
                     if detached.is_some() {
-                        self.reap_detached(db).await?;
+                        self.namespace().reap_detached(db).await?;
                     }
                     return Ok(());
                 }

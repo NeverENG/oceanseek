@@ -42,7 +42,15 @@ flowchart TB
 
 `Workspace::import` 和 `Workspace::fork` 共用卷的登记、校验和发布流程。基线和已修改的分支都可以作为下一次分叉的源。挂载后会话始终绑定同一个卷，首次写入无需切卷。
 
-数据面按访问方式分工。[Namespace](src/namespace.rs) 按父目录和名称解析对象，负责目录枚举与批量属性查询。[Object](src/object.rs) 表示卷内的对象 ID 和属性，读取内容时才访问 LOB。重命名保留对象 ID，不同卷中相同的 ID 可独立修改。写操作由会话划定事务边界，[目录变更](src/session/namespace.rs) 和 [对象编辑](src/session/write.rs) 共用提交结果保护。
+数据面按访问方式分工。构造 `volume.namespace()` 和 `volume.object(id)` 只绑定身份，不查询数据库，也不延长文件生命周期。
+
+| 入口 | 行为 |
+|---|---|
+| [Namespace](src/namespace.rs) | 按父目录和名称查找、枚举、批量取属性。[创建、删除和重命名](src/namespace/change.rs) 在同一事务内更新目录项、对象和父目录时间。 |
+| [Object](src/object.rs) | 按卷和文件 ID 获取属性或读内容。[写入、追加、截断和修改属性](src/object/edit.rs) 直接用锁定的属性规划操作。批量小文件读取仍按卷一次查询。 |
+| [VolumeSession](src/session.rs) | 协调连接、超时、事务、引用和缓存版本。目录操作只需询问目标 ID 是否有引用，引用锁持有至提交结束。 |
+
+`Metadata` 是一次查询或修改返回的属性快照。重命名保持对象 ID 不变。删除名称后，持有引用的进程仍可读原对象，最后一个引用释放后才清理。重挂后 ID 可能复用，不能跨挂载依赖旧 ID。
 
 这些边界在单机内成立。挂载进程的初始化和文件服务使用同一套数据库凭据。逻辑分层不提供租户级权限隔离，也没有额外的控制面常驻进程。
 

@@ -11,6 +11,8 @@ mod workspace;
 pub use workspace::Import;
 
 #[cfg(target_os = "linux")]
+mod fs;
+#[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
 pub use session::VolumeSession;
