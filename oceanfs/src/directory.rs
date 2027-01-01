@@ -1,4 +1,4 @@
-//! Bounded keyset scan for an immutable directory. Linux can resume inside
+//! Bounded keyset scan for an open directory. Linux can resume inside
 //! the last reply when getdents() consumed only a prefix of its records.
 use crate::volume::Volume;
 use mysql_async::{Result, prelude::Queryable};
@@ -30,6 +30,7 @@ pub struct Directory {
     volume: Volume,
     parent: u64,
     start: u64,
+    after: Vec<u8>,
     rows: Vec<Entry>,
     eof: bool,
 }
@@ -40,6 +41,7 @@ impl Directory {
             volume,
             parent,
             start: 0,
+            after: Vec::new(),
             rows: Vec::new(),
             eof: false,
         }
@@ -48,6 +50,25 @@ impl Directory {
     fn index(&self, offset: u64) -> Option<usize> {
         let index = offset.checked_sub(self.start)?;
         (index <= self.rows.len() as u64).then_some(index as usize)
+    }
+
+    // The cookie refers to the old listing. After a mutation its ordinal
+    // may have shifted, but the last consumed name is still a valid bound.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn invalidate(&mut self, offset: u64) {
+        match self.index(offset) {
+            Some(0) => {}
+            Some(i) => {
+                self.after = std::mem::take(&mut self.rows[i - 1].name);
+                self.start = offset;
+            }
+            None => {
+                self.after.clear();
+                self.start = 0;
+            }
+        }
+        self.rows.clear();
+        self.eof = false;
     }
 
     /// Answer a kernel page from the current batch without checking out a connection.
@@ -102,7 +123,8 @@ impl Directory {
             return Ok(&self.rows[(offset - self.start) as usize..]);
         }
         let after = match self.index(offset) {
-            Some(i) if i > 0 => self.rows[i - 1].name.clone(),
+            Some(0) => self.after.clone(),
+            Some(i) => self.rows[i - 1].name.clone(),
             _ if offset == 0 => Vec::new(),
             // Only a seek outside the window needs an ordinal lookup.
             _ => {
@@ -118,7 +140,7 @@ impl Directory {
             }
         };
         let sql = scan_sql(self.volume, plus, limit);
-        let params = (self.parent, after);
+        let params = (self.parent, after.as_slice());
         let rows: Vec<Entry> = if plus {
             db.exec_map(
                 sql,
@@ -147,6 +169,7 @@ impl Directory {
         };
         self.eof = rows.len() < limit;
         self.start = offset;
+        self.after = after;
         self.rows = rows;
         Ok(&self.rows)
     }
@@ -208,6 +231,33 @@ mod tests {
         dir.rows.clear();
         assert!(!dir.is_fresh());
         assert_eq!(dir.covering_prefix(b".a"), Some([].as_slice()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalidation_keeps_the_last_consumed_name_including_at_page_boundaries() {
+        let mut dir = Directory::new(Volume([1; 16]), 1);
+        dir.start = 512;
+        dir.after = b"previous".to_vec();
+        dir.eof = true;
+        dir.invalidate(512);
+        assert_eq!(dir.after, b"previous");
+        assert!(dir.cached(512, false).is_none());
+        for name in [0x80, 0xff] {
+            dir.rows.push(Entry {
+                name: vec![name],
+                file_id: 2,
+                kind: REGULAR,
+                attributes: None,
+            });
+        }
+        dir.invalidate(513);
+        assert_eq!(dir.after, [0x80]);
+        assert_eq!(dir.start, 513);
+        assert!(dir.cached(513, false).is_none());
+        dir.invalidate(0);
+        assert!(dir.after.is_empty());
+        assert_eq!(dir.start, 0);
     }
 
     #[test]

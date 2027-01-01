@@ -23,7 +23,7 @@ impl Workspace {
     }
 }
 
-pub async fn initialize(db: &mut impl Queryable) -> Result<()> {
+pub(crate) async fn initialize(db: &mut impl Queryable) -> Result<()> {
     db.query_drop("CREATE DATABASE IF NOT EXISTS oceanfs_catalog")
         .await?;
     db.query_drop(

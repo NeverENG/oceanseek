@@ -1,12 +1,13 @@
 //! One-shot hints from ordered metadata queries. Listing never loads file data.
 //! The first read of a group fetches small siblings together, then each reply
 //! transfers its bytes to the Linux page cache.
-use crate::directory::{Attributes, Entry, REGULAR};
-use crate::read::{SMALL_FILE, Siblings};
+use crate::directory::{Attributes, DIRECTORY, Entry, REGULAR};
+use crate::read::{Node, SMALL_FILE, Siblings};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 const GROUP: usize = 16;
+const DIRECTORIES: usize = 512;
 
 #[derive(Default)]
 pub(super) struct Scan(Mutex<Window>);
@@ -14,6 +15,7 @@ pub(super) struct Scan(Mutex<Window>);
 #[derive(Default)]
 struct Window {
     epoch: u64,
+    dots: HashMap<u64, [Node; 2]>,
     gaps: HashMap<u64, std::ops::Range<Vec<u8>>>,
     groups: VecDeque<Vec<u64>>,
     ready: HashMap<u64, Vec<u8>>,
@@ -49,7 +51,7 @@ impl Window {
     }
 
     fn gap(&mut self, parent: u64, start: &[u8], end: &[u8]) {
-        if self.gaps.len() == 512 {
+        if self.gaps.len() == DIRECTORIES {
             self.gaps.clear();
         }
         self.gaps.insert(parent, start.to_vec()..end.to_vec());
@@ -65,7 +67,22 @@ impl Scan {
         }
     }
 
-    pub(super) fn observe(&self, epoch: u64, parent: u64, start: u64, rows: &[Entry]) {
+    pub(super) fn take_dots(&self, epoch: u64, id: u64) -> Option<[Node; 2]> {
+        let mut window = self.0.lock().unwrap();
+        if window.epoch != epoch {
+            return None;
+        }
+        window.dots.remove(&id)
+    }
+
+    pub(super) fn observe(
+        &self,
+        epoch: u64,
+        parent: u64,
+        directory: Option<Node>,
+        start: u64,
+        rows: &[Entry],
+    ) {
         let mut window = self.0.lock().unwrap();
         if !window.advance(epoch) {
             return;
@@ -75,6 +92,23 @@ impl Scan {
             && let Some(row) = rows.first()
         {
             window.gap(parent, &[], &row.name);
+        }
+        // READDIRPLUS already supplied both nodes needed by a child open.
+        if let Some(parent) = directory {
+            for row in rows {
+                if row.kind == DIRECTORY
+                    && let Some(attr) = row.attributes
+                {
+                    if window.dots.len() == DIRECTORIES {
+                        window.dots.clear();
+                    }
+                    let child = Node {
+                        id: row.file_id,
+                        attr,
+                    };
+                    window.dots.insert(child.id, [child, parent]);
+                }
+            }
         }
         window.group(
             rows.iter()
@@ -157,6 +191,21 @@ mod tests {
     }
 
     #[test]
+    fn directory_hints_are_single_use_and_cannot_cross_a_rename() {
+        let scan = Scan::default();
+        let parent = |id| Some(Node::from((id, 0o40755, 0, 0, 0)));
+        let mut rows = [file(3, 0), file(4, 1)];
+        rows[0].kind = DIRECTORY;
+        scan.observe(0, 1, parent(1), 0, &rows);
+        assert!(scan.take_dots(0, 4).is_none());
+        assert!(scan.take_dots(1, 3).is_none());
+        scan.observe(1, 2, parent(2), 0, &rows);
+        scan.observe(0, 1, parent(1), 0, &rows);
+        assert_eq!(scan.take_dots(1, 3).unwrap().map(|n| n.id), [3, 2]);
+        assert!(scan.take_dots(1, 3).is_none());
+    }
+
+    #[test]
     fn lookup_gap_is_half_open_and_invalidated_by_writes() {
         let scan = Scan::default();
         scan.gap(1, 7, b"b", b"d");
@@ -171,9 +220,9 @@ mod tests {
     fn only_the_first_page_proves_absence() {
         let scan = Scan::default();
         let rows = [file(0x80, 1)];
-        scan.observe(1, 2, 4, &rows);
+        scan.observe(1, 2, None, 4, &rows);
         assert!(!scan.missing(1, 2, b".ignore"));
-        scan.observe(1, 2, 0, &rows);
+        scan.observe(1, 2, None, 0, &rows);
         assert!(scan.missing(1, 2, b".ignore"));
         assert!(!scan.missing(1, 2, &[0x80]));
         assert!(!scan.missing(1, 2, &[0xff]));
@@ -192,7 +241,7 @@ mod tests {
             file(5, 4096),
         ];
         rows[3].kind = SYMLINK;
-        scan.observe(0, 1, 0, &rows);
+        scan.observe(0, 1, None, 0, &rows);
         let data = scan.read(0, 5, |ids| {
             assert_eq!(ids, [2, 5]);
             Some(vec![(2, vec![255]), (5, vec![0; 4096])])
@@ -204,8 +253,6 @@ mod tests {
 
     #[test]
     fn range_handoff_preserves_name_order_and_skips_non_regular_files() {
-        use crate::read::Node;
-
         let scan = Scan::default();
         let siblings = Siblings::from([
             (b"a".to_vec(), Node::from((7, 0o100644, 4096, 0, 0))),
@@ -226,13 +273,13 @@ mod tests {
     fn late_batch_cannot_repopulate_a_new_generation() {
         let scan = Scan::default();
         let rows = [file(1, 1), file(2, 1)];
-        scan.observe(0, 1, 0, &rows);
+        scan.observe(0, 1, None, 0, &rows);
         let data = scan.read(0, 1, |_| {
-            scan.observe(1, 1, 0, &[]);
+            scan.observe(1, 1, None, 0, &[]);
             Some(vec![(1, vec![1]), (2, vec![2])])
         });
         assert!(data.is_none());
-        scan.observe(0, 1, 0, &rows);
+        scan.observe(0, 1, None, 0, &rows);
         assert!(scan.read(1, 2, |_| unreachable!()).is_none());
     }
 
@@ -240,7 +287,7 @@ mod tests {
     fn failed_batch_is_bounded_and_falls_back() {
         let scan = Scan::default();
         let rows: Vec<_> = (1..=32).map(|id| file(id, 1)).collect();
-        scan.observe(0, 1, 0, &rows);
+        scan.observe(0, 1, None, 0, &rows);
         assert!(
             scan.read(0, 17, |ids| {
                 assert_eq!(ids, (17..=32).collect::<Vec<_>>());

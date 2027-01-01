@@ -155,41 +155,10 @@ struct LookupWindow {
     siblings: Siblings,
 }
 
-/// A directory has one parent. READDIRPLUS already fetched both nodes
-/// needed for its first two records. Hand them to the next open once.
-#[derive(Default)]
-struct DirectoryHints {
-    epoch: u64,
-    pairs: HashMap<u64, [Node; 2]>,
-}
-
-impl DirectoryHints {
-    const LIMIT: usize = 512;
-
-    fn remember(&mut self, epoch: u64, child: Node, parent: Node) {
-        if epoch < self.epoch {
-            return;
-        }
-        if epoch != self.epoch || self.pairs.len() == Self::LIMIT {
-            self.pairs.clear();
-            self.epoch = epoch;
-        }
-        self.pairs.insert(child.id, [child, parent]);
-    }
-
-    fn take(&mut self, epoch: u64, id: u64) -> Option<[Node; 2]> {
-        if self.epoch != epoch {
-            return None;
-        }
-        self.pairs.remove(&id)
-    }
-}
-
 pub struct OceanFs {
     session: VolumeSession,
     owner: Owner,
     lookups: Mutex<LookupWindow>,
-    hints: Mutex<DirectoryHints>,
     scan: scan::Scan,
     next_handle: AtomicU64,
     dirs: Mutex<Directories>,
@@ -204,7 +173,6 @@ impl OceanFs {
                 gid: getegid().as_raw(),
             },
             lookups: Mutex::default(),
-            hints: Mutex::default(),
             scan: scan::Scan::default(),
             next_handle: AtomicU64::new(1),
             dirs: Mutex::default(),
@@ -301,6 +269,21 @@ impl OceanFs {
         }
     }
 
+    // Only an existing handle can still refer to a detached inode. Keep
+    // reference tracking off the directory enumeration and lookup paths.
+    fn reply_attr(&self, node: session::Result<Node>, reply: ReplyAttr) {
+        match node {
+            Ok(node) => {
+                let mut attr = self.owner.attr(node.id, &node.attr);
+                if self.session.detached(node.id) {
+                    attr.nlink = 0;
+                }
+                reply.attr(&TTL, &attr);
+            }
+            Err(error) => reply.error(error.into()),
+        }
+    }
+
     fn data(&self, ino: INodeNo, offset: u64, size: u32, reply: ReplyData) {
         match self.session.read(ino.0, offset, size) {
             Ok(bytes) => reply.data(&bytes),
@@ -329,7 +312,7 @@ impl OceanFs {
         let mut dir = handle.lock().map_err(|_| Errno::EIO)?;
         let epoch = self.session.epoch();
         if dir.epoch != epoch {
-            dir.cursor = self.session.directory(ino.0);
+            dir.cursor.invalidate(offset.saturating_sub(2));
             dir.dots = None;
             dir.epoch = epoch;
         }
@@ -377,20 +360,16 @@ impl OceanFs {
             )? {
                 break;
             }
-            if row.kind == DIRECTORY
-                && let (Some(parent), Some(attr)) = (parent, row.attributes)
-            {
-                let child = Node {
-                    id: row.file_id,
-                    attr,
-                };
-                self.hints.lock().unwrap().remember(epoch, child, parent);
-            }
             offset += 1;
         }
         if offset > start {
-            self.scan
-                .observe(epoch, ino.0, start - 2, &rows[..(offset - start) as usize]);
+            self.scan.observe(
+                epoch,
+                ino.0,
+                parent,
+                start - 2,
+                &rows[..(offset - start) as usize],
+            );
         }
         Ok(())
     }
@@ -432,10 +411,7 @@ impl Filesystem for OceanFs {
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.session.stat(ino.0) {
-            Ok(node) => reply.attr(&TTL, &self.owner.attr(node.id, &node.attr)),
-            Err(e) => reply.error(e.into()),
-        }
+        self.reply_attr(self.session.stat(ino.0), reply);
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
@@ -595,10 +571,10 @@ impl Filesystem for OceanFs {
             TimeOrNow::Now => Mtime::Now,
             TimeOrNow::SpecificTime(t) => Mtime::SpecificTime(t),
         });
-        match self.session.edit(ino.0, Edit::Set { size, mode, mtime }) {
-            Ok(node) => reply.attr(&TTL, &self.owner.attr(node.id, &node.attr)),
-            Err(e) => reply.error(e.into()),
-        }
+        self.reply_attr(
+            self.session.edit(ino.0, Edit::Set { size, mode, mtime }),
+            reply,
+        );
     }
 
     fn write(
@@ -681,7 +657,7 @@ impl Filesystem for OceanFs {
         let dir = OpenDir {
             epoch,
             cursor: self.session.directory(ino.0),
-            dots: self.hints.lock().unwrap().take(epoch, ino.0),
+            dots: self.scan.take_dots(epoch, ino.0),
         };
         {
             let mut dirs = self.dirs.lock().unwrap();
@@ -743,18 +719,5 @@ mod tests {
         assert!(directory_flags(auto).is_empty());
         assert_eq!(directory_flags(plus), plus);
         assert_eq!(directory_flags(InitFlags::all()), plus | auto);
-    }
-
-    #[test]
-    fn directory_hints_are_single_use_and_cannot_cross_a_rename() {
-        let node = |id| Node::from((id, 0o40755, 0, 0, 0));
-        let mut hints = DirectoryHints::default();
-        hints.remember(0, node(3), node(1));
-        assert!(hints.take(1, 3).is_none());
-        hints.remember(1, node(3), node(2));
-        // A delayed reply from the old parent must not overwrite the new one.
-        hints.remember(0, node(3), node(1));
-        assert_eq!(hints.take(1, 3).unwrap().map(|n| n.id), [3, 2]);
-        assert!(hints.take(1, 3).is_none());
     }
 }

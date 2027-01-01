@@ -233,7 +233,7 @@ fn read_only_mount() -> Result<()> {
 fn writable_mount() -> Result<()> {
     use std::{
         io::Write,
-        os::unix::fs::{FileExt, PermissionsExt},
+        os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     };
 
     let temp = tempfile::tempdir()?;
@@ -244,6 +244,11 @@ fn writable_mount() -> Result<()> {
     fs::create_dir(&mount)?;
     fs::create_dir(&input)?;
     fs::write(input.join("base"), b"abcdef")?;
+    let many = input.join("many");
+    fs::create_dir(&many)?;
+    for i in 0..640 {
+        fs::write(many.join(format!("f{i:0180}")), [])?;
+    }
     fs::create_dir(input.join("ordered"))?;
     fs::write(input.join("ordered/a"), [1, 255])?;
     fs::write(input.join("ordered/b"), b"old")?;
@@ -254,6 +259,17 @@ fn writable_mount() -> Result<()> {
     fs::remove_dir_all(&input)?;
     run(&["mount", &name, point])?;
     let guard = Cleanup(point);
+
+    // Force several getdents calls. Removing the consumed prefix changes
+    // every remaining ordinal, but must not skip any surviving names.
+    let many = mount.join("many");
+    let mut removed = 0;
+    for child in fs::read_dir(&many)? {
+        fs::remove_file(child?.path())?;
+        removed += 1;
+    }
+    assert_eq!(removed, 640);
+    fs::remove_dir(many)?;
 
     // Index refresh looks up a file and probes hidden names before readdir.
     // A missing key must never alias the first sibling in its range.
@@ -310,6 +326,8 @@ fn writable_mount() -> Result<()> {
     fs::write(&replacement, b"replacement")?;
     assert!(fs::remove_dir(&dir).is_err());
     fs::rename(&replacement, &path)?;
+    assert_eq!(file.metadata()?.nlink(), 0);
+    assert_eq!(fs::metadata(&path)?.nlink(), 1);
     assert_eq!(fs::read(&path)?, b"replacement");
     file.write_all_at(b"OLD", 0)?;
     let mut old = [0; 8];
@@ -340,6 +358,9 @@ fn writable_mount() -> Result<()> {
     let deleted = dir.join("gone");
     let open = fs::File::create(&deleted)?;
     fs::remove_file(&deleted)?;
+    assert_eq!(open.metadata()?.nlink(), 0);
+    open.set_len(1)?;
+    assert_eq!(open.metadata()?.nlink(), 0);
     open.write_all_at(b"alive", 0)?;
     drop(open);
     assert!(!deleted.try_exists()?);

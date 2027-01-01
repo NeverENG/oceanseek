@@ -89,6 +89,16 @@ impl VolumeSession {
         }
     }
 
+    pub(crate) fn detached(&self, id: u64) -> bool {
+        !self.read_only
+            && self
+                .refs
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|r| r.detached)
+    }
+
     pub(crate) fn closed(&self, id: u64) -> Result<()> {
         if self.read_only {
             return Ok(());

@@ -194,8 +194,10 @@ Larger requests in those paths return EFBIG. Server packet and transaction
 limits may be lower. Ordinary sequential append and truncate-to-zero avoid
 these rebuild limits. Sparse allocation, hard links, writable mmap, owner
 changes and full POSIX compatibility are outside the current contract.
-A crash or fork during the lifetime of an unlinked open file may leave an
-unreferenced object pending reclamation.
+Open files remain accessible through their existing handles after unlink or
+replacement and report a link count of zero. A crash or fork during the
+lifetime of an unlinked open file may leave an unreferenced object
+pending reclamation.
 
 ## Opt-in CLI tests
 

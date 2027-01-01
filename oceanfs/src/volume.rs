@@ -77,7 +77,7 @@ impl Volume {
         anyhow::bail!("missing root directory")
     }
 
-    pub async fn fork_to(self, db: &mut impl Queryable, target: Volume) -> Result<()> {
+    pub(crate) async fn fork_to(self, db: &mut impl Queryable, target: Volume) -> Result<()> {
         db.query_drop(format!(
             "FORK DATABASE {} TO {}",
             self.database(),
