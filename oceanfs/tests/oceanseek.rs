@@ -217,6 +217,18 @@ fn read_only_mount() -> Result<()> {
     let mut tail = [0; 16];
     assert_eq!(file.read_at(&mut tail, bytes.len() as u64 - 7)?, 7);
     assert_eq!(&tail[..7], &bytes[bytes.len() - 7..]);
+    // After the first OPEN, a capable kernel can open files locally. The
+    // read-only mount must still reject writes and keep live descriptors busy.
+    let reopened = fs::File::open(mount.join(raw))?;
+    assert_eq!(reopened.read_at(&mut tail, 0)?, tail.len());
+    assert_eq!(tail, bytes[..tail.len()]);
+    drop(reopened);
+    assert!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(mount.join(raw))
+            .is_err()
+    );
     assert!(fs::write(mount.join("new"), []).is_err());
     assert!(!cli(&["unmount", point])?.status.success());
     drop(file);

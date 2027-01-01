@@ -237,6 +237,53 @@ and 455 executions before, 102.024 ms and 453 executions after. This
 improvement comes mainly from Git's refreshed stat data. OceanFS does
 not edit the index or change Git's validation settings.
 
+### Parallel search and FUSE request costs
+
+An earlier comparison saw `rg -j4 needle` rise from 31.30 to 33.95 ms
+after directory hints moved into the scan window. To isolate locking,
+use four release builds on the same 384-file repository. Run all 24
+permutations once in shuffled order (Python seed 15). For each build,
+mount read-only, time the search and its immediate repeat, then unmount.
+Compare sorted output to all 384 local matches. Sample prepared executions
+outside each timed interval. Only the client mount starts cold.
+
+| Build | First scan median ms | Repeat median ms | First scan executions |
+|---|---:|---:|---:|
+| Before the directory fixes, `35b64bcc` | 26.237 | 7.684 | 211 |
+| Shared scan window, `0b889169` | 26.395 | 7.602 | 211 |
+| Same fixes with only the directory hint split restored | 26.256 | 7.804 | 211.5 |
+| Shared window with kernel file opens | 25.284 | 5.297 | 212 |
+
+All 96 repeats recorded zero prepared executions. The split prototype
+kept directory resumption and detached-handle fixes. It won 16 of 24
+first scans against the shared window, with a median paired saving of
+0.336 ms and a median absolute deviation of 0.832 ms. The earlier 8.5%
+difference did not recur consistently. Keep the shared window.
+
+In separate diagnostic builds, time each scan mutex acquisition with
+`Instant` and aggregate counters once at teardown. Over 16 fresh mounts
+of the shared-window baseline, 1,137 acquisitions per scan took a
+median of 0.459 ms in total (maximum total 0.676 ms). This includes
+uncontended acquisition and timer cost. It does not measure lock hold
+time or rule out scheduling effects. Worker times overlap and cannot
+be subtracted from elapsed time.
+
+On read-only mounts Linux can [handle file opens](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/file.c#L123-L153)
+and [suppress flush requests](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/file.c#L494-L519).
+Median regular-file OPEN / FLUSH / RELEASE callback counts fell from
+384 / 0 / 384 to 1 / 1 / 0. Against `0b889169`, kernel opens won 18 of
+24 first scans and all 24 repeats. Median paired savings were 1.443 and
+2.468 ms. The read-write mount still tracks open references, including
+read-only descriptors, across unlink and rename.
+
+For a two-build check, keep the original tree outside the mount and use
+a workspace imported from that tree. The script alternates build order,
+checks both results against local ripgrep and emits raw timings in ns.
+
+```sh
+python3 tests/scan.py ./repo walk ./before ./after --pairs 24 > scans.csv
+```
+
 ## Storage experiment
 
 Measure the physical IDs referenced by the four volume databases on one

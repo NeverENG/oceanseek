@@ -157,6 +157,7 @@ struct LookupWindow {
 
 pub struct OceanFs {
     session: VolumeSession,
+    kernel_open: bool,
     owner: Owner,
     lookups: Mutex<LookupWindow>,
     scan: scan::Scan,
@@ -168,6 +169,7 @@ impl OceanFs {
     pub fn new(session: VolumeSession) -> Self {
         Self {
             session,
+            kernel_open: false,
             owner: Owner {
                 uid: geteuid().as_raw(),
                 gid: getegid().as_raw(),
@@ -384,6 +386,10 @@ fn finish(reply: ReplyEmpty, result: session::Result<()>) {
 
 impl Filesystem for OceanFs {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        self.kernel_open = self.session.read_only()
+            && config
+                .capabilities()
+                .contains(InitFlags::FUSE_NO_OPEN_SUPPORT);
         config
             .add_capabilities(
                 directory_flags(config.capabilities())
@@ -418,9 +424,14 @@ impl Filesystem for OceanFs {
         if self.session.read_only() && flags.acc_mode() != OpenAccMode::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
+        // On a read-only mount no file handle state is needed. Linux treats
+        // ENOSYS as success and skips subsequent OPEN and RELEASE requests.
+        // Writable mounts must still pin files across unlink and replacement.
+        if self.kernel_open {
+            return reply.error(Errno::ENOSYS);
+        }
         self.session.opened(ino.0);
-        // A read-only close has no dirty pages or errors to report. Avoid
-        // FUSE_FLUSH invalidating otherwise hot inode attributes.
+        // With explicit OPEN, skip FLUSH on read-only descriptors.
         let mut cache = FopenFlags::FOPEN_KEEP_CACHE;
         if flags.acc_mode() == OpenAccMode::O_RDONLY {
             cache |= FopenFlags::FOPEN_NOFLUSH;
@@ -602,7 +613,13 @@ impl Filesystem for OceanFs {
 
     // No userspace dirty buffers. Successful WRITE replies already imply COMMIT.
     fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
-        reply.ok();
+        // Without OPEN there is no per-file FOPEN_NOFLUSH flag. Let Linux
+        // suppress future FLUSH requests for this read-only connection.
+        if self.kernel_open {
+            reply.error(Errno::ENOSYS);
+        } else {
+            reply.ok();
+        }
     }
     fn fsync(&self, _: &Request, _: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
         reply.ok();
