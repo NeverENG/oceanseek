@@ -1,9 +1,10 @@
 //! Linux adapter. File data stays in the kernel page cache. Changes commit
-//! synchronously and invalidate speculative metadata before replying.
+//! synchronously and invalidate speculative reads before replying.
+mod scan;
 use crate::session::{self, Change, Edit, Mtime, VolumeSession};
 use crate::{
     directory::{Attributes, DIRECTORY, Directory, REGULAR, SYMLINK},
-    read::{Node, Siblings},
+    read::{Node, SMALL_FILE, Siblings},
 };
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -169,6 +170,7 @@ pub struct OceanFs {
     owner: Owner,
     lookups: Mutex<LookupWindow>,
     hints: Mutex<DirectoryHints>,
+    scan: scan::Scan,
     next_handle: AtomicU64,
     dirs: Mutex<HashMap<u64, Arc<Mutex<OpenDir>>>>,
 }
@@ -183,6 +185,7 @@ impl OceanFs {
             },
             lookups: Mutex::default(),
             hints: Mutex::default(),
+            scan: scan::Scan::default(),
             next_handle: AtomicU64::new(1),
             dirs: Mutex::default(),
         }
@@ -190,6 +193,9 @@ impl OceanFs {
 
     fn resolve(&self, parent: u64, name: &[u8]) -> Result<Node, Errno> {
         let epoch = self.session.epoch();
+        if self.scan.missing(epoch, parent, name) {
+            return Err(Errno::ENOENT);
+        }
         let prefetch = {
             let mut window = self.lookups.lock().unwrap();
             if window.epoch == epoch && window.parent == parent {
@@ -201,7 +207,13 @@ impl OceanFs {
                 false
             }
         };
-        let (node, siblings) = self.session.lookup(parent, name, prefetch)?;
+        let mut siblings = self.session.probe(parent, name, prefetch)?;
+        let Some(node) = siblings.remove(name) else {
+            if let Some((next, _)) = siblings.first_key_value() {
+                self.scan.gap(epoch, parent, name, next);
+            }
+            return Err(Errno::ENOENT);
+        };
         *self.lookups.lock().unwrap() = LookupWindow {
             epoch,
             parent,
@@ -288,6 +300,7 @@ impl OceanFs {
             Some(rows) => rows,
             None => self.session.page(cursor, offset - 2, plus)?,
         };
+        let start = offset;
         for row in rows {
             let kind = match row.kind {
                 REGULAR => FileType::RegularFile,
@@ -315,6 +328,10 @@ impl OceanFs {
                 self.hints.lock().unwrap().remember(epoch, child, parent);
             }
             offset += 1;
+        }
+        if offset > start {
+            self.scan
+                .observe(epoch, ino.0, start - 2, &rows[..(offset - start) as usize]);
         }
         Ok(())
     }
@@ -583,6 +600,14 @@ impl Filesystem for OceanFs {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        if offset == 0
+            && size >= SMALL_FILE
+            && let Some(bytes) = self.scan.read(self.session.epoch(), ino.0, |ids| {
+                self.session.read_small(ids).ok()
+            })
+        {
+            return reply.data(&bytes);
+        }
         self.data(ino, offset, size, reply);
     }
 

@@ -84,6 +84,49 @@ reuse the attributes from the parent listing for `.` and `..`, leaving
 one listing query each. Timings varied with background activity. For
 example, Git ranged from 197–595 ms before and 180–399 ms after.
 
+### Small-file reads and missing names
+
+A separate diagnostic build of `bf4e0718` logged the queries for
+`rg --sort path needle` on the same fixture. Excluding the mount's root stat,
+all 936 prepared executions were accounted for.
+
+| Query | Count |
+|---|---:|
+| Directory listings, including the root and `.git` | 110 |
+| Root dot entries | 1 |
+| Name probes for `.git` | 109 |
+| Name probes for `.rgignore`, `.ignore`, `.gitignore` | 330 |
+| Git metadata probes for `info` and `exclude` | 2 |
+| File ranges | 384 |
+
+Sorted search listed first. The first name of each of 109 directories
+ruled out four missing names, saving 436 probes. Reading four files per
+leaf in one primary-key query reduced 384 reads to 96. A batch-only build
+measured 648 executions. Both changes together measured 212. Parallel
+search probed first, so it benefited from retaining the empty interval
+between a requested name and the first greater key.
+
+The following run used uninstrumented release builds, default upload
+settings, ten alternating pairs and the same tenant counter as above.
+Repeat each command immediately on its own mount before unmounting.
+Compare all output, sorting parallel search results before comparison.
+Times are medians in ms. A fresh mount resets client caches only.
+
+| Command | First scan before → after | Executions before → after | Repeat before → after |
+|---|---:|---:|---:|
+| `rg --sort path needle` | 181.500 → 89.935 | 936 → 212 | 19.525 → 18.845 |
+| `rg -j4 needle` | 56.635 → 35.180 | 932 → 321 | 8.595 → 8.465 |
+| `ls -lR` | 42.650 → 39.970 | 110 → 110 | 6.100 → 6.320 |
+| `git --no-optional-locks status --porcelain` | 217.835 → 222.440 | 964 → 948 | 16.995 → 18.765 |
+
+Every immediate repeat recorded zero prepared executions on both builds.
+Parallel search ranged from 320 to 325 executions after the change.
+Concurrent readers can use ordinary range reads while a batch is in
+flight. Git took slightly longer despite fewer executions. These results
+cover short files in narrow directories. A sparse reader can fetch up
+to 15 unused siblings per batch, so the scan gains should not be
+extrapolated to random reads.
+
 ## Storage experiment
 
 Measure the physical IDs referenced by the four volume databases on one

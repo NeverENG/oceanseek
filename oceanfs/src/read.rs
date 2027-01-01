@@ -1,4 +1,4 @@
-//! Read-only volume queries. Only range reads project LOB data.
+//! Read-only volume queries. Only explicit reads project LOB data.
 use crate::{directory::Attributes, volume::Volume};
 use mysql_async::{Result, prelude::Queryable};
 
@@ -7,6 +7,9 @@ pub struct Node {
     pub id: u64,
     pub attr: Attributes,
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) const SMALL_FILE: u32 = 4096;
 
 pub type Siblings = std::collections::BTreeMap<Vec<u8>, Node>;
 
@@ -36,16 +39,24 @@ impl Volume {
         name: &[u8],
         prefetch: bool,
     ) -> Result<Option<(Node, Siblings)>> {
+        let mut siblings = self.probe(db, parent, name, prefetch).await?;
+        Ok(siblings.remove(name).map(|hit| (hit, siblings)))
+    }
+
+    /// Retain the next key on a miss so the caller can prove an empty range.
+    pub(crate) async fn probe(
+        self,
+        db: &mut impl Queryable,
+        parent: u64,
+        name: &[u8],
+        prefetch: bool,
+    ) -> Result<Siblings> {
         let schema = self.database();
-        let bound = if prefetch {
-            ">= ? ORDER BY e.name LIMIT 64"
-        } else {
-            "= ?"
-        };
+        let limit = if prefetch { 64 } else { 1 };
         let sql = format!(
             "SELECT e.name,f.id,f.mode,f.size,f.mtime_ns,f.ctime_ns
             FROM {schema}.entries e JOIN {schema}.files f ON f.id=e.file_id
-            WHERE e.parent_id=? AND e.name {bound}"
+            WHERE e.parent_id=? AND e.name >= ? ORDER BY e.name LIMIT {limit}"
         );
         let rows = db
             .exec_map(
@@ -56,8 +67,7 @@ impl Volume {
                 },
             )
             .await?;
-        let mut siblings: Siblings = rows.into_iter().collect();
-        Ok(siblings.remove(name).map(|hit| (hit, siblings)))
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn stat(self, db: &mut impl Queryable, id: u64) -> Result<Option<Node>> {
@@ -84,6 +94,22 @@ impl Volume {
         Ok(pair.map(|(id, m, s, t, c, p, pm, ps, pt, pc)| {
             [(id, m, s, t, c).into(), (p, pm, ps, pt, pc).into()]
         }))
+    }
+
+    /// Recheck the size in SQL in case a sibling grew after enumeration.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn read_small(
+        self,
+        db: &mut impl Queryable,
+        ids: Vec<u64>,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        let keys = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT id,content FROM {}.files WHERE id IN ({keys})
+             AND size <= {SMALL_FILE} AND content IS NOT NULL",
+            self.database()
+        );
+        db.exec(sql, ids).await
     }
 
     pub async fn read(

@@ -234,10 +234,26 @@ fn writable_mount() -> Result<()> {
     fs::create_dir(&mount)?;
     fs::create_dir(&input)?;
     fs::write(input.join("base"), b"abcdef")?;
+    fs::create_dir(input.join("scan"))?;
+    fs::write(input.join("scan/a"), [0, 255])?;
+    fs::write(input.join("scan/b"), [0x81; 4096])?;
     run(&["import", input.to_str().unwrap(), &name])?;
     fs::remove_dir_all(&input)?;
     run(&["mount", &name, point])?;
     let guard = Cleanup(point);
+
+    // Reading a may fetch b. A later write must discard the undelivered
+    // sibling and creating a hidden file must invalidate the negative range.
+    let scan = mount.join("scan");
+    assert_eq!(fs::read_dir(&scan)?.count(), 2);
+    assert_eq!(fs::read(scan.join("a"))?, [0, 255]);
+    fs::write(scan.join("b"), b"new")?;
+    assert_eq!(fs::read(scan.join("b"))?, b"new");
+    let ignore = scan.join(".ignore");
+    assert!(!ignore.try_exists()?);
+    fs::write(&ignore, b"a")?;
+    assert_eq!(fs::read(&ignore)?, b"a");
+    fs::remove_dir_all(scan)?;
 
     let path = mount.join("base");
     let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;

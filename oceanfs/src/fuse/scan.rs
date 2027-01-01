@@ -1,0 +1,217 @@
+//! One-shot hints from ordered directory pages. Listing never loads file data.
+//! The first read of a group fetches small siblings together, then each reply
+//! transfers its bytes to the Linux page cache.
+use crate::directory::{Entry, REGULAR};
+use crate::read::SMALL_FILE;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+const GROUP: usize = 16;
+
+#[derive(Default)]
+pub(super) struct Scan(Mutex<Window>);
+
+#[derive(Default)]
+struct Window {
+    epoch: u64,
+    gaps: HashMap<u64, std::ops::Range<Vec<u8>>>,
+    groups: VecDeque<Vec<u64>>,
+    ready: HashMap<u64, Vec<u8>>,
+}
+
+impl Window {
+    fn advance(&mut self, epoch: u64) -> bool {
+        if epoch > self.epoch {
+            *self = Self {
+                epoch,
+                ..Self::default()
+            };
+        }
+        epoch == self.epoch
+    }
+
+    fn gap(&mut self, parent: u64, start: &[u8], end: &[u8]) {
+        if self.gaps.len() == 512 {
+            self.gaps.clear();
+        }
+        self.gaps.insert(parent, start.to_vec()..end.to_vec());
+    }
+}
+
+impl Scan {
+    // A lookup miss followed by key K proves [name, K) is empty.
+    pub(super) fn gap(&self, epoch: u64, parent: u64, start: &[u8], end: &[u8]) {
+        let mut window = self.0.lock().unwrap();
+        if window.advance(epoch) {
+            window.gap(parent, start, end);
+        }
+    }
+
+    pub(super) fn observe(&self, epoch: u64, parent: u64, start: u64, rows: &[Entry]) {
+        let mut window = self.0.lock().unwrap();
+        if !window.advance(epoch) {
+            return;
+        }
+        // VARBINARY ordering also proves absence before the first entry.
+        if start == 0
+            && let Some(row) = rows.first()
+        {
+            window.gap(parent, &[], &row.name);
+        }
+        let mut ids = rows
+            .iter()
+            .filter(|row| {
+                row.kind == REGULAR
+                    && row
+                        .attributes
+                        .is_some_and(|a| (1..=u64::from(SMALL_FILE)).contains(&a.size))
+            })
+            .map(|row| row.file_id);
+        loop {
+            let group: Vec<_> = ids.by_ref().take(GROUP).collect();
+            if group.len() < 2 {
+                break;
+            }
+            if window.groups.len() == 32 {
+                window.groups.pop_front();
+            }
+            window.groups.push_back(group);
+        }
+    }
+
+    pub(super) fn missing(&self, epoch: u64, parent: u64, name: &[u8]) -> bool {
+        let window = self.0.lock().unwrap();
+        window.epoch == epoch
+            && window
+                .gaps
+                .get(&parent)
+                .is_some_and(|gap| gap.start.as_slice() <= name && name < gap.end.as_slice())
+    }
+
+    pub(super) fn read(
+        &self,
+        epoch: u64,
+        id: u64,
+        fetch: impl FnOnce(Vec<u64>) -> Option<Vec<(u64, Vec<u8>)>>,
+    ) -> Option<Vec<u8>> {
+        let group = {
+            let mut window = self.0.lock().unwrap();
+            if window.epoch != epoch {
+                return None;
+            }
+            if let Some(bytes) = window.ready.remove(&id) {
+                return Some(bytes);
+            }
+            let index = window.groups.iter().position(|ids| ids.contains(&id))?;
+            window.groups.remove(index)?
+        };
+        // Never hold the window lock across SQL. A missed or failed batch
+        // falls back to the ordinary range read for the requested inode.
+        let rows = fetch(group)?;
+        let mut window = self.0.lock().unwrap();
+        if window.epoch != epoch {
+            return None;
+        }
+        // At most 64 undelivered files (256 KiB) per mount.
+        if window.ready.len() + rows.len() > 64 {
+            window.ready.clear();
+        }
+        window.ready.extend(rows);
+        window.ready.remove(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory::{Attributes, SYMLINK};
+
+    fn file(id: u64, size: u64) -> Entry {
+        Entry {
+            name: vec![id as u8],
+            file_id: id,
+            kind: REGULAR,
+            attributes: Some(Attributes {
+                mode: 0o100644,
+                size,
+                mtime_ns: 0,
+                ctime_ns: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn lookup_gap_is_half_open_and_invalidated_by_writes() {
+        let scan = Scan::default();
+        scan.gap(1, 7, b"b", b"d");
+        assert!(!scan.missing(1, 7, b"a"));
+        assert!(scan.missing(1, 7, b"b"));
+        assert!(scan.missing(1, 7, b"c"));
+        assert!(!scan.missing(1, 7, b"d"));
+        assert!(!scan.missing(2, 7, b"c"));
+    }
+
+    #[test]
+    fn only_the_first_page_proves_absence() {
+        let scan = Scan::default();
+        let rows = [file(0x80, 1)];
+        scan.observe(1, 2, 4, &rows);
+        assert!(!scan.missing(1, 2, b".ignore"));
+        scan.observe(1, 2, 0, &rows);
+        assert!(scan.missing(1, 2, b".ignore"));
+        assert!(!scan.missing(1, 2, &[0x80]));
+        assert!(!scan.missing(1, 2, &[0xff]));
+        assert!(!scan.missing(1, 3, b".ignore"));
+        assert!(!scan.missing(2, 2, b".ignore"));
+    }
+
+    #[test]
+    fn handoff_is_single_use_and_only_includes_small_regular_files() {
+        let scan = Scan::default();
+        let mut rows = [
+            file(1, 0),
+            file(2, 1),
+            file(3, 4097),
+            file(4, 1),
+            file(5, 4096),
+        ];
+        rows[3].kind = SYMLINK;
+        scan.observe(0, 1, 0, &rows);
+        let data = scan.read(0, 5, |ids| {
+            assert_eq!(ids, [2, 5]);
+            Some(vec![(2, vec![255]), (5, vec![0; 4096])])
+        });
+        assert_eq!(data.unwrap().len(), 4096);
+        assert_eq!(scan.read(0, 2, |_| unreachable!()), Some(vec![255]));
+        assert_eq!(scan.read(0, 2, |_| unreachable!()), None);
+    }
+
+    #[test]
+    fn late_batch_cannot_repopulate_a_new_generation() {
+        let scan = Scan::default();
+        let rows = [file(1, 1), file(2, 1)];
+        scan.observe(0, 1, 0, &rows);
+        let data = scan.read(0, 1, |_| {
+            scan.observe(1, 1, 0, &[]);
+            Some(vec![(1, vec![1]), (2, vec![2])])
+        });
+        assert!(data.is_none());
+        scan.observe(0, 1, 0, &rows);
+        assert!(scan.read(1, 2, |_| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn failed_batch_is_bounded_and_falls_back() {
+        let scan = Scan::default();
+        let rows: Vec<_> = (1..=32).map(|id| file(id, 1)).collect();
+        scan.observe(0, 1, 0, &rows);
+        assert!(
+            scan.read(0, 17, |ids| {
+                assert_eq!(ids, (17..=32).collect::<Vec<_>>());
+                None
+            })
+            .is_none()
+        );
+        assert!(scan.read(0, 18, |_| unreachable!()).is_none());
+    }
+}

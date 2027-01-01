@@ -123,37 +123,34 @@ impl VolumeSession {
         })
     }
 
-    pub(crate) fn lookup(
-        &self,
-        parent: u64,
-        name: &[u8],
-        prefetch: bool,
-    ) -> Result<(Node, Siblings)> {
-        self.query(async |db| self.volume.lookup(db, parent, name, prefetch).await)
+    pub(crate) fn probe(&self, parent: u64, name: &[u8], prefetch: bool) -> Result<Siblings> {
+        self.query(async |db| self.volume.probe(db, parent, name, prefetch).await)
+    }
+
+    pub(crate) fn read_small(&self, ids: Vec<u64>) -> Result<Vec<(u64, Vec<u8>)>> {
+        self.query(async |db| self.volume.read_small(db, ids).await)
     }
 
     pub(crate) fn read(&self, id: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
-        self.query(async |db| self.volume.read(db, id, offset, size).await)
+        self.query(async |db| self.volume.read(db, id, offset, size).await)?
+            .ok_or(Failure(Errno::ENOENT))
     }
 
     pub(crate) fn stat(&self, id: u64) -> Result<Node> {
-        self.query(async |db| self.volume.stat(db, id).await)
+        self.query(async |db| self.volume.stat(db, id).await)?
+            .ok_or(Failure(Errno::ENOENT))
     }
 
     pub(crate) fn dots(&self, id: u64) -> Result<[Node; 2]> {
-        self.query(async |db| self.volume.dots(db, id).await)
+        self.query(async |db| self.volume.dots(db, id).await)?
+            .ok_or(Failure(Errno::ENOENT))
     }
 
-    fn query<T>(
-        &self,
-        run: impl AsyncFnOnce(&mut Conn) -> mysql_async::Result<Option<T>>,
-    ) -> Result<T> {
-        self.runtime
-            .block_on(async {
-                let mut db = self.pool.get_conn().await?;
-                run(&mut db).await
-            })?
-            .ok_or(Failure(Errno::ENOENT))
+    fn query<T>(&self, run: impl AsyncFnOnce(&mut Conn) -> mysql_async::Result<T>) -> Result<T> {
+        self.runtime.block_on(async {
+            let mut db = self.pool.get_conn().await?;
+            Ok(run(&mut db).await?)
+        })
     }
 
     fn transaction<T>(
