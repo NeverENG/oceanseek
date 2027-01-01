@@ -108,6 +108,10 @@ impl VolumeSession {
         Directory::new(self.volume, id)
     }
 
+    pub(crate) fn preview(&self, cursor: &mut Directory) -> Result<()> {
+        self.query(async |db| cursor.preview(db).await)
+    }
+
     pub(crate) fn page<'a>(
         &self,
         cursor: &'a mut Directory,

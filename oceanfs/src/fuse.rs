@@ -90,6 +90,26 @@ struct OpenDir {
     dots: Option<[Node; 2]>,
 }
 
+/// Parallel walkers open a directory, probe hidden names, then enumerate it.
+/// Only the newest handle needs to advertise its unread cursor to LOOKUP.
+#[derive(Default)]
+struct Directories {
+    handles: HashMap<u64, Arc<Mutex<OpenDir>>>,
+    pending: HashMap<u64, u64>,
+}
+
+impl Directories {
+    fn pending(&self, ino: u64) -> Option<Arc<Mutex<OpenDir>>> {
+        self.handles.get(self.pending.get(&ino)?).cloned()
+    }
+
+    fn unpublish(&mut self, ino: u64, fh: u64) {
+        if self.pending.get(&ino) == Some(&fh) {
+            self.pending.remove(&ino);
+        }
+    }
+}
+
 enum Page {
     Plain(ReplyDirectory),
     Plus(ReplyDirectoryPlus),
@@ -172,7 +192,7 @@ pub struct OceanFs {
     hints: Mutex<DirectoryHints>,
     scan: scan::Scan,
     next_handle: AtomicU64,
-    dirs: Mutex<HashMap<u64, Arc<Mutex<OpenDir>>>>,
+    dirs: Mutex<Directories>,
 }
 
 impl OceanFs {
@@ -191,10 +211,43 @@ impl OceanFs {
         }
     }
 
+    fn lookup_preview(&self, epoch: u64, parent: u64, name: &[u8]) -> Result<Option<Node>, Errno> {
+        let Some(handle) = self.dirs.lock().unwrap().pending(parent) else {
+            return Ok(None);
+        };
+        // A concurrent reader already owns this cursor. Use a normal probe
+        // instead of waiting for its SQL or disturbing its resume position.
+        let Ok(mut dir) = handle.try_lock() else {
+            return Ok(None);
+        };
+        if dir.epoch != epoch {
+            return Ok(None);
+        }
+        if dir.cursor.is_fresh() {
+            self.session.preview(&mut dir.cursor)?;
+        }
+        let Some(rows) = dir.cursor.covering_prefix(name) else {
+            return Ok(None);
+        };
+        let row = rows
+            .iter()
+            .find(|row| row.name == name)
+            .ok_or(Errno::ENOENT)?;
+        Ok(Some(Node {
+            id: row.file_id,
+            attr: row.attributes.ok_or(Errno::EIO)?,
+        }))
+    }
+
     fn resolve(&self, parent: u64, name: &[u8]) -> Result<Node, Errno> {
         let epoch = self.session.epoch();
         if self.scan.missing(epoch, parent, name) {
             return Err(Errno::ENOENT);
+        }
+        if name.starts_with(b".")
+            && let Some(node) = self.lookup_preview(epoch, parent, name)?
+        {
+            return Ok(node);
         }
         let prefetch = {
             let mut window = self.lookups.lock().unwrap();
@@ -260,13 +313,11 @@ impl OceanFs {
         page: &mut Page,
     ) -> Result<(), Errno> {
         // Never hold the handle table lock across I/O.
-        let handle = self
-            .dirs
-            .lock()
-            .unwrap()
-            .get(&fh.0)
-            .cloned()
-            .ok_or(Errno::EBADF)?;
+        let handle = {
+            let mut dirs = self.dirs.lock().unwrap();
+            dirs.unpublish(ino.0, fh.0);
+            dirs.handles.get(&fh.0).cloned().ok_or(Errno::EBADF)?
+        };
         let mut dir = handle.lock().map_err(|_| Errno::EIO)?;
         let epoch = self.session.epoch();
         if dir.epoch != epoch {
@@ -624,10 +675,11 @@ impl Filesystem for OceanFs {
             cursor: self.session.directory(ino.0),
             dots: self.hints.lock().unwrap().take(epoch, ino.0),
         };
-        self.dirs
-            .lock()
-            .unwrap()
-            .insert(id, Arc::new(Mutex::new(dir)));
+        {
+            let mut dirs = self.dirs.lock().unwrap();
+            dirs.handles.insert(id, Arc::new(Mutex::new(dir)));
+            dirs.pending.insert(ino.0, id);
+        }
         reply.opened(
             FileHandle(id),
             FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE,
@@ -664,7 +716,11 @@ impl Filesystem for OceanFs {
         _: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        self.dirs.lock().unwrap().remove(&fh.0);
+        {
+            let mut dirs = self.dirs.lock().unwrap();
+            dirs.unpublish(ino.0, fh.0);
+            dirs.handles.remove(&fh.0);
+        }
         finish(reply, self.session.closed(ino.0));
     }
 }

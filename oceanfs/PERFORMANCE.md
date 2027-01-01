@@ -127,6 +127,46 @@ cover short files in narrow directories. A sparse reader can fetch up
 to 15 unused siblings per batch, so the scan gains should not be
 extrapolated to random reads.
 
+### Sharing the first directory page with LOOKUP
+
+A diagnostic build showed that parallel search opens each directory
+*before* probing hidden names. A prototype that handed off the preview
+at open missed that opportunity. The final build fills the open handle's
+own cursor between OPENDIR and the first READDIRPLUS. Only hidden-name
+probes can trigger the 17-row preview. A full preview leaves EOF unknown.
+
+Compare `3ff44f36` with this change using ten alternating pairs and
+fresh read-only mounts. The setup and counter are the same as in the
+small-file run. The table shows medians. Fractional counts are the
+average of the two central samples. All 120 immediate repeats across
+both builds recorded zero prepared executions.
+
+| Workload | First run ms before → after | Executions before → after |
+|---|---:|---:|
+| `rg -j4 needle` | 33.114 → 26.545 | 322.5 → 211 |
+| `rg --sort path needle` | 86.474 → 83.485 | 212 → 212 |
+| `git --no-optional-locks status --porcelain` | 191.394 → 192.132 | 948 → 948 |
+| Random lstat | 106.295 → 106.545 | 255 → 255 |
+| After listing the parent | 105.476 → 105.798 | 254 → 254 |
+| After listing the parent, including a missing hidden name | 106.219 → 106.506 | 255 → 255 |
+
+For the random workloads import a separate tree with 4,096 one-byte
+files named `wide/f0000` through `wide/f4095`. Use Python
+`random.Random(15).sample(range(4096), 256)` for the lstat order.
+For the last two rows list the mount root outside timing. The last
+row probes `wide/.ignore` before the sample. Check inode and size
+against the baseline, and compare command output (sort parallel
+matches first). These rows leave the wide directory unopened.
+The Git and random medians increased slightly with unchanged counts.
+
+To exercise the preview on the same wide tree, open `os.scandir("wide")`
+after listing the root but leave the iterator unread. In 12 alternating
+pairs, probing `.ignore` cost **0.616 → 0.682 ms** (one execution each).
+The 256 random stats then took 111.661 → 109.409 ms (254 executions
+each). Consuming the iterator took 7.781 → 6.425 ms (9 → 8 executions).
+Verify all 4,096 names in order. A caller that closes the iterator without
+reading it pays for unused metadata. The preview never fetches file data.
+
 ## Storage experiment
 
 Measure the physical IDs referenced by the four volume databases on one

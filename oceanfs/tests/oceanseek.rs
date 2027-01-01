@@ -183,6 +183,9 @@ fn read_only_mount() -> Result<()> {
     for i in 0..801 {
         fs::write(input.join("sub").join(i.to_string()), [])?;
     }
+    for i in 0..18 {
+        fs::write(input.join(format!("sub/.{i:02}")), [i])?;
+    }
     run(&["import", input.to_str().unwrap(), &name])?;
     fs::remove_dir_all(&input)?;
     run(&["mount", "--read-only", &name, point])?;
@@ -196,10 +199,17 @@ fn read_only_mount() -> Result<()> {
             std::path::Path::new(raw)
         );
         ensure!(fs::read(mount.join("link"))? == bytes, "binary mismatch");
-        let names = fs::read_dir(mount.join("sub"))?
+        // Probe both sides of the 17-row prefix between open and getdents.
+        let entries = fs::read_dir(mount.join("sub"))?;
+        assert!(!mount.join("sub/.00a").try_exists()?);
+        assert_eq!(fs::read(mount.join("sub/.16"))?, [16]);
+        assert_eq!(fs::read(mount.join("sub/.17"))?, [17]);
+        let names = entries
             .map(|child| Ok(child?.file_name()))
-            .collect::<std::io::Result<std::collections::HashSet<_>>>()?;
-        assert_eq!(names.len(), 801);
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(names.len(), 819);
+        let names: std::collections::HashSet<_> = names.into_iter().collect();
+        assert_eq!(names.len(), 819);
         assert!(names.contains(OsStr::new("800")));
         assert!(!mount.join("missing").try_exists()?);
     }
@@ -245,6 +255,11 @@ fn writable_mount() -> Result<()> {
     // Reading a may fetch b. A later write must discard the undelivered
     // sibling and creating a hidden file must invalidate the negative range.
     let scan = mount.join("scan");
+    let entries = fs::read_dir(&scan)?;
+    assert!(!scan.join(".missing").try_exists()?);
+    fs::write(scan.join(".created"), b"x")?;
+    assert_eq!(entries.count(), 3);
+    fs::remove_file(scan.join(".created"))?;
     assert_eq!(fs::read_dir(&scan)?.count(), 2);
     assert_eq!(fs::read(scan.join("a"))?, [0, 255]);
     fs::write(scan.join("b"), b"new")?;

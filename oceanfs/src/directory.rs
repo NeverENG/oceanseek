@@ -68,6 +68,36 @@ impl Directory {
         offset: u64,
         plus: bool,
     ) -> Result<&[Entry]> {
+        self.load(db, offset, plus, BATCH).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.start == 0 && self.rows.is_empty() && !self.eof
+    }
+
+    /// Seed the same cursor that a later opendir will consume. One extra
+    /// row lets directories with up to 16 entries establish EOF immediately.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn preview(&mut self, db: &mut impl Queryable) -> Result<()> {
+        self.load(db, 0, true, 17).await?;
+        Ok(())
+    }
+
+    /// A full page says nothing about names beyond the last key.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn covering_prefix(&self, name: &[u8]) -> Option<&[Entry]> {
+        let rows = self.cached(0, true)?;
+        (self.eof || rows.last().is_some_and(|last| name <= last.name.as_slice())).then_some(rows)
+    }
+
+    async fn load(
+        &mut self,
+        db: &mut impl Queryable,
+        offset: u64,
+        plus: bool,
+        limit: usize,
+    ) -> Result<&[Entry]> {
         if self.cached(offset, plus).is_some() {
             return Ok(&self.rows[(offset - self.start) as usize..]);
         }
@@ -87,7 +117,7 @@ impl Directory {
                 name
             }
         };
-        let sql = scan_sql(self.volume, plus);
+        let sql = scan_sql(self.volume, plus, limit);
         let params = (self.parent, after);
         let rows: Vec<Entry> = if plus {
             db.exec_map(
@@ -115,14 +145,14 @@ impl Directory {
             })
             .await?
         };
-        self.eof = rows.len() < BATCH;
+        self.eof = rows.len() < limit;
         self.start = offset;
         self.rows = rows;
         Ok(&self.rows)
     }
 }
 
-fn scan_sql(volume: Volume, plus: bool) -> String {
+fn scan_sql(volume: Volume, plus: bool, limit: usize) -> String {
     let db = volume.database();
     let projection = if plus {
         format!(
@@ -134,7 +164,7 @@ fn scan_sql(volume: Volume, plus: bool) -> String {
     };
     format!(
         "SELECT {projection} WHERE e.parent_id = ? AND e.name > ?
-             ORDER BY e.name LIMIT {BATCH}"
+             ORDER BY e.name LIMIT {limit}"
     )
 }
 
@@ -145,11 +175,39 @@ mod tests {
     #[test]
     fn only_plus_joins_and_neither_scan_transfers_lobs() {
         for plus in [true, false] {
-            let sql = scan_sql(Volume([0; 16]), plus);
+            let sql = scan_sql(Volume([0; 16]), plus, BATCH);
             assert_eq!(sql.contains("JOIN"), plus);
             assert!(!sql.contains("content") && !sql.contains('*'));
             assert!(sql.contains("e.name > ?"));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preview_covers_only_known_keys_until_eof() {
+        let mut dir = Directory::new(Volume([1; 16]), 1);
+        assert!(dir.is_fresh());
+        assert!(dir.covering_prefix(b".a").is_none());
+        dir.rows.push(Entry {
+            name: vec![b'.', 0x80],
+            file_id: 2,
+            kind: REGULAR,
+            attributes: Some(Attributes {
+                mode: 0o100644,
+                size: 1,
+                mtime_ns: 0,
+                ctime_ns: 0,
+            }),
+        });
+        assert!(!dir.is_fresh());
+        assert!(dir.covering_prefix(b".a").is_some());
+        assert!(dir.covering_prefix(&[b'.', 0x80]).is_some());
+        assert!(dir.covering_prefix(&[b'.', 0xff]).is_none());
+        dir.eof = true;
+        assert!(dir.covering_prefix(&[b'.', 0xff]).is_some());
+        dir.rows.clear();
+        assert!(!dir.is_fresh());
+        assert_eq!(dir.covering_prefix(b".a"), Some([].as_slice()));
     }
 
     #[test]
