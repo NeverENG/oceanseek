@@ -284,6 +284,32 @@ checks both results against local ripgrep and emits raw timings in ns.
 python3 tests/scan.py ./repo walk ./before ./after --pairs 24 > scans.csv
 ```
 
+## Detached object recovery
+
+On Linux 6.12 and OceanSeek 4.6.3.1, the native `detached_file_recovery`
+test kept a 1 MiB + 1 byte file open across unlink, same-name recreation
+and fork. The child had no old file or marker before its first mount.
+The parent descriptor still supported reads and writes. After SIGKILL,
+the source retained the old row until remount. With two independent opens,
+only the last release reclaimed the object.
+
+Observed `EXPLAIN` operators on this fixture for the [volume SQL](src/volume.rs)
+were as follows. Plans can vary with statistics.
+
+| Path | entries | files |
+|---|---|---|
+| Clean mount probe | TABLE RANGE SCAN on parent 0 | No access for this probe |
+| Last release | TABLE GET | TABLE GET |
+| Recovery batch | TABLE RANGE SCAN through the last selected key | TABLE GET via nested loop |
+
+A separate stress run held 130 replaced files and one removed directory
+open. The child kept only the root and one linked file after three batches.
+After an external lazy unmount, both remount and deferred drop failed while
+the descriptors remained usable. After closing them, read-only remount
+succeeded. A separate SIGKILL followed by a read-only remount reduced the
+source file count from three to two and preserved the linked file. These
+checks measure logical rows, not bytes reclaimed by compaction.
+
 ## Storage experiment
 
 Measure the physical IDs referenced by the four volume databases on one

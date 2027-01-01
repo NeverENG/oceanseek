@@ -93,10 +93,12 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
+    let worker = guard.prepare_mount(&mut pool.get_conn().await?).await?;
     let storage = VolumeSession::new(volume, pool, read_only).await?;
     let session = Session::new(OceanFs::new(storage), &path, &config)?.spawn()?;
     // Keep Tokio's I/O driver running while the kernel calls back for getattr.
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let _worker = worker;
         ensure!(path.metadata()?.is_dir(), "mounted root is not a directory");
         drop((dir, guard));
         writeln!(std::io::stdout(), "READY")?;

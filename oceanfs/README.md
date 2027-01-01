@@ -195,16 +195,27 @@ limits may be lower. Ordinary sequential append and truncate-to-zero avoid
 these rebuild limits. Sparse allocation, hard links, writable mmap, owner
 changes and full POSIX compatibility are outside the current contract.
 Open files remain accessible through their existing handles after unlink or
-replacement and report a link count of zero. A crash or fork during the
-lifetime of an unlinked open file may leave an unreferenced object
-pending reclamation.
+replacement and report a link count of zero. The last FUSE release deletes
+both the file and its private entry. Linux can deliver that release after
+close returns. This guarantee excludes O_PATH references that bypass OPEN.
+
+A fork inherits no handles. OceanFS removes detached objects from the child
+before publishing it. After a worker crash, unmount the disconnected mount
+and mount again. Even a read-only mount needs DELETE permission during
+startup if detached rows remain. An external lazy unmount can leave a
+worker serving old descriptors. Close them before mounting or dropping the
+volume.
+
+Stop all earlier workers before upgrading. The two tables are unchanged.
+Earlier drafts left no marker for detached files, so this cleanup cannot
+identify those historical rows. Do not mix worker versions on a volume.
 
 ## Opt-in CLI tests
 
 Set `OCEANFS_TEST_URL` to a disposable tenant. Tests use unique names. Lifecycle tests delete their own volumes.
 Other tests may leave volumes for inspection. The first test also works against local MySQL 8.4.
 Mount tests require Linux FUSE. MariaDB can exercise the first four paths
-with a small input tree. The final four tests need native OceanSeek features.
+with a small input tree. The final five tests need native OceanSeek features.
 
 ```sh
 cargo test --locked --test oceanseek import_and_list -- --ignored
@@ -213,6 +224,7 @@ cargo test --locked --test oceanseek writable_mount -- --ignored
 cargo test --locked --test oceanseek lifecycle_recovery -- --ignored
 cargo test --locked --test oceanseek stream_and_fork -- --ignored
 cargo test --locked --test oceanseek fork_while_mounted -- --ignored
+cargo test --locked --test oceanseek detached_file_recovery -- --ignored
 cargo test --locked --test oceanseek branch_lifecycle -- --ignored
 cargo test --locked --test oceanseek direct_import -- --ignored
 ```
@@ -248,5 +260,4 @@ block inventory needs access to OceanSeek virtual tables.
 ## Remaining work
 
 Measure physical storage amplification after compaction and run the official
-ranking workload. Recovery of unlinked file rows inside a live volume remains
-separate from reclaiming entire volumes.
+ranking workload.

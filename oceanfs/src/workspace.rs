@@ -49,7 +49,7 @@ pub async fn create(db: &mut Conn, target: &Workspace, source: Source<'_>) -> Re
                 }
             }
         }
-        volume.wait_for_root(db).await?;
+        volume.prepare_for_publish(db).await?;
         ensure!(
             catalog::publish(db, volume, target).await?,
             "volume already published or missing"

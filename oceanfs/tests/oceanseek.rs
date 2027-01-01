@@ -476,6 +476,101 @@ fn fork_while_mounted() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
+async fn detached_file_recovery() -> Result<()> {
+    use oceanfs::volume::Volume;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::{FileExt, MetadataExt},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    async fn markers(db: &mut Conn, volume: Volume) -> mysql_async::Result<Vec<u64>> {
+        db.query(format!(
+            "SELECT file_id FROM {}.entries WHERE parent_id=0",
+            volume.database()
+        ))
+        .await
+    }
+
+    let mut db = connect().await?;
+    let work = tempfile::tempdir()?;
+    let trial = tempfile::tempdir()?;
+    let point = work.path().to_str().unwrap();
+    let branch = trial.path().to_str().unwrap();
+    let name = format!("orphan-{}", rand::random::<u64>());
+    let child = format!("{name}-child");
+    run(&["import", point, &name])?;
+    let source = catalog::resolve(&mut db, &name.parse().unwrap())
+        .await?
+        .unwrap();
+
+    // Own the worker so we can interrupt it before the final FUSE RELEASE.
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_oceanfs"))
+        .env("OCEANFS_URL", std::env::var("OCEANFS_TEST_URL")?)
+        .args(["serve", &name, point])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    BufReader::new(worker.stdout.take().unwrap()).read_line(&mut ready)?;
+    assert_eq!(ready, "READY\n");
+    let mounted = Cleanup(point);
+    let path = work.path().join("file");
+    fs::write(&path, vec![0x51; 1024 * 1024 + 1])?;
+    let open = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    let id = open.metadata()?.ino();
+    fs::remove_file(&path)?;
+    fs::write(&path, b"new")?;
+    assert_eq!(open.metadata()?.nlink(), 0);
+    assert_eq!(markers(&mut db, source).await?, [id]);
+
+    // A fork inherits rows, never the source's live descriptors.
+    run(&["fork", &name, &child])?;
+    let target = catalog::resolve(&mut db, &child.parse().unwrap())
+        .await?
+        .unwrap();
+    assert!(target.stat(&mut db, id).await?.is_none());
+    assert!(markers(&mut db, target).await?.is_empty());
+    run(&["mount", "--read-only", &child, branch])?;
+    let _child = Cleanup(branch);
+    assert_eq!(fs::read(trial.path().join("file"))?, b"new");
+    open.write_all_at(b"OLD", 0)?;
+    let mut bytes = [0; 3];
+    open.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"OLD");
+
+    worker.kill()?;
+    worker.wait()?;
+    drop(open);
+    drop(mounted);
+    assert!(source.stat(&mut db, id).await?.is_some());
+    run(&["mount", &name, point])?;
+    let _remount = Cleanup(point);
+    assert!(source.stat(&mut db, id).await?.is_none());
+    assert!(markers(&mut db, source).await?.is_empty());
+    assert_eq!(fs::read(&path)?, b"new");
+
+    // RELEASE is asynchronous. Only the last open may reclaim the file.
+    let first = fs::File::open(&path)?;
+    let last = fs::File::open(&path)?;
+    let id = last.metadata()?.ino();
+    fs::remove_file(&path)?;
+    drop(first);
+    last.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"new");
+    drop(last);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while source.stat(&mut db, id).await?.is_some() {
+        ensure!(Instant::now() < deadline, "final RELEASE left inode {id}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(markers(&mut db, source).await?.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "requires Linux FUSE and a disposable tenant with DROP privileges"]
 async fn lifecycle_recovery() -> Result<()> {
     use oceanfs::{lifecycle::Guard, volume::Volume};

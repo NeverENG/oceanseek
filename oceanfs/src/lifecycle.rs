@@ -1,5 +1,5 @@
 //! Short Linux control-plane locks. Bindings disappear even on SIGKILL.
-//! Published mounts are tracked by the kernel, not by this socket.
+//! Kernel mount records and a worker binding cover disconnected and lazy mounts.
 use crate::{
     catalog::{self, Workspace},
     volume::Volume,
@@ -45,6 +45,22 @@ impl Guard {
         self.volume
     }
 
+    // A lazy unmount can hide a live worker from mountinfo. Keep a second
+    // binding through the last request without blocking ordinary unmount.
+    fn claim_worker(&self) -> Result<UnixListener> {
+        let key = format!("oceanfs-worker-{}", self.volume.database());
+        UnixListener::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
+            .context("volume still has a live worker")
+    }
+
+    /// Claim the volume before removing rows inherited from a dead session.
+    /// The caller keeps this binding until the FUSE worker has drained.
+    pub async fn prepare_mount(&self, db: &mut Conn) -> Result<UnixListener> {
+        let worker = self.claim_worker()?;
+        self.volume.reap_detached(db).await?;
+        Ok(worker)
+    }
+
     /// Only retire a published binding by name, or an unpublished ID by explicit
     /// recovery. The name can be reused as soon as this transaction commits.
     pub async fn retire(&self, db: &mut Conn, expected: Option<&Workspace>) -> Result<()> {
@@ -52,6 +68,7 @@ impl Guard {
             !crate::mountinfo::active()?.contains_key(&self.volume),
             "workspace is mounted"
         );
+        let _worker = self.claim_worker()?;
         let id = self.volume.0.as_slice();
         let mut tx = db.start_transaction(TxOpts::default()).await?;
         let binding: Option<Option<Vec<u8>>> = tx

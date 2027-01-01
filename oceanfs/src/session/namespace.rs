@@ -64,18 +64,25 @@ async fn detach(
             return Err(Failure(Errno::ENOTEMPTY));
         }
     }
-    tx.exec_drop(
-        format!("DELETE FROM {db}.entries WHERE parent_id=? AND name=?"),
-        key,
-    )
-    .await?;
     if handles.contains_key(&id) {
+        // Inode zero is never a directory. Preserve a durable, indexed name
+        // for the object until the last RELEASE, even across a database fork.
+        tx.exec_drop(
+            format!("UPDATE {db}.entries SET parent_id=0,name=? WHERE parent_id=? AND name=?"),
+            (id.to_be_bytes(), key.0, key.1),
+        )
+        .await?;
         tx.exec_drop(
             format!("UPDATE {db}.files SET ctime_ns=? WHERE id=?"),
             (now, id),
         )
         .await?;
     } else {
+        tx.exec_drop(
+            format!("DELETE FROM {db}.entries WHERE parent_id=? AND name=?"),
+            key,
+        )
+        .await?;
         tx.exec_drop(format!("DELETE FROM {db}.files WHERE id=?"), (id,))
             .await?;
     }
@@ -113,10 +120,8 @@ impl VolumeSession {
         refs.remove(&id);
         drop(refs);
         if detached {
-            let db = self.volume.database();
             self.transaction(async |tx| {
-                tx.exec_drop(format!("DELETE FROM {db}.files WHERE id=?"), (id,))
-                    .await?;
+                self.volume.release_detached(tx, id).await?;
                 Ok(())
             })?;
         }
