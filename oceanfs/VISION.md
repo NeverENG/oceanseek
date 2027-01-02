@@ -2,7 +2,7 @@
 
 **OceanFS 是 OceanSeek 之上的 Agent Workspace Runtime。** 许多 Agent 可以从同一份项目文件出发，独立修改、编译和测试，再把选定的文件版本交给下一批 Agent。Git、编译器和测试工具继续使用普通 Linux 目录。
 
-**单机首版设计已冻结。** 范围包括[分层视图](LAYERS.md)、[分层感知与共享读取](decisions/0002-single-node-read-sharing.md)和[运行时执行契约](decisions/0003-single-node-runtime.md)。当前已实现分层视图和对象级写时复制。方案 C 的变化记录、跨工作空间读取合并与共享调度仍待实现，后续按[单机验收计划](ACCEPTANCE.md)逐项验证。
+**单机首版设计已冻结。** 范围包括[分层视图](LAYERS.md)、[分层感知与共享读取](decisions/0002-single-node-read-sharing.md)和[运行时执行契约](decisions/0003-single-node-runtime.md)。已实现分层视图、对象级写时复制和方案 C 的单挂载变化记录。P0 用[影子测试](src/session/shadow.rs)验证判断，P1 在单进程内[保护不可变基线](src/session/baseline.rs)。P2 让同一批次的工作空间[合并在途内容读取](src/session/baseline/flights.rs)。P3 在同一进程内按[活跃工作空间轮转](src/session/scheduler.rs)，复用 Tokio 工作线程和数据库连接池。P4 让[同进程可写挂载](PERFORMANCE.md#p4-writable-mount-isolation)在提交结果不明时单独断开。P5 让同源工作空间在[错峰读取](PERFORMANCE.md#p5-immutable-content-reuse)时也能复用不可变内容。每个共享可写挂载还可在本地复用[名称和属性查询结果](PERFORMANCE.md#mount-local-metadata-revalidation)。
 
 我们希望存储开销主要随**实际变化量**增长，执行资源主要随**活跃工作量**增长。一个只登记、未修改、未挂载的工作空间，理想成本是一条 Catalog 绑定。
 
@@ -27,7 +27,7 @@ flowchart LR
 3. **交接。** 将候选结果固定为 `B1`，让验证任务从它派生。交接的是已提交的文件视图。进程、打开的句柄和未同步的内存状态留在原会话。
 4. **结束。** 放弃失败分支后可以从 `B0` 重试。只要还有任务引用 `B0` 或 `B1`，删除源工作空间就不能破坏这些结果。
 
-今天可以用 `oceanfs fork main baseline` 建立起点，由调度器保证 `baseline` 不再被写入或换绑。让 Runtime 强制保护基线、按稳定身份交接，是后续设计。上述流程不要求引入完整的版本历史或自动合并。
+用 `oceanfs fork main baseline` 可以建立起点。单机应用可将干净起点的稳定 ID 交给 `Baseline::start`，在第一次派生时取得保护。独立 CLI 进程仍由调度器协调。上述流程不要求引入完整的版本历史或自动合并。
 
 **单机首版保证起点一致，允许逐个发布。** 如果第 73 个任务创建失败，前 72 个可以继续工作。调度器先核实第 73 个绑定的提交结果，再从原来的 `B0` 补齐缺失的任务。
 
@@ -60,12 +60,10 @@ OceanFS 利用文件操作语义做增量计算，通过异步调度和批处理
 | 同时搜索、编辑和编译。分别测试正常运行、数据库变慢和写入节点失联 | 交互请求 p99、吞吐、排队字节、其他会话的错误、恢复后的内容 | 队列无限增长、编译挤占点读资源、接管后旧节点仍能写入，或无关会话一起失效 |
 | 持续创建、挂载、修改和删除分支，再停止新任务并等待回收 | 活跃引用数、空闲连接、内存、未回收行数与排空时间 | 任务结束后资源仍持续增长，或回收影响存活分支 |
 
-已有[单机实验](PERFORMANCE.md#shared-workspace-forks)验证了 100 次顺序干净分叉没有新增文件数据行。并发挂载、持续混合负载与跨节点恢复仍需独立验证。
+已有[单机实验](PERFORMANCE.md#shared-workspace-forks)验证了 100 次顺序干净分叉没有新增文件数据行。[进程内混合负载](PERFORMANCE.md#p3-shared-execution)覆盖 1,000 个已登记、30 个活跃的工作空间。持续多挂载负载与跨节点恢复仍需独立验证。
 
 ## 现在与下一步
 
-当前版本在单台 Linux 主机运行，默认使用原生数据库分叉。`import --layered` 已支持有界分层视图、对象级写时复制和同步提交。每个挂载仍有自己的进程和连接池。
+单机版统一使用[分层 CoW](LAYERS.md)。同一项目的工作空间共享一个物理库，干净分叉只发布一条绑定。CLI 每次挂载独立运行。嵌入式应用可让多个挂载共享 WorkspaceRuntime，按批次为不可变内容分配预算。两条路径都在 OceanSeek 提交成功后确认写入。
 
-下一步按[单机验收计划](ACCEPTANCE.md)先验证一个挂载内的变化判断，再验证跨会话合并、真实多挂载隔离和混合负载。已有分层布局足以验证这套语义。预建单库内每 Store 一对表是独立的存储目标，受限账号的六个命令通过后再把分层设为默认评测路径，保留原生数据库分叉作对照。跨节点接管需要先证明旧写入者无法越过所有权边界。
-
-[运行与限制](README.md) · [架构决策](decisions/0001-agent-workspace-runtime.md) · [分层视图](LAYERS.md) · [实测记录](PERFORMANCE.md)
+后续按[单机验收计划](ACCEPTANCE.md)持续验证编译、元数据访问和混合负载。允许仅有预建库权限的账号管理多个 Store 是独立的存储目标。跨节点接管需要先证明旧写入者无法越过所有权边界。

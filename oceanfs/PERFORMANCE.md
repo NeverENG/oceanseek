@@ -2,17 +2,163 @@
 
 These are local [#15](https://github.com/oceanbase/oceanseek/issues/15) experiments.
 The organizers supply the ranking workload. No official score is implied.
-The [single-host acceptance plan](ACCEPTANCE.md) specifies future comparisons
-for shared reads. The measurements below predate cross-workspace read sharing.
+The [P2 comparison](#p2-in-flight-content-reads) covers in-process sharing.
+[P3](#p3-shared-execution) measures mixed workloads and scheduling.
+[P4](#p4-writable-mount-isolation) tests two writable FUSE mounts in one process.
+[P5](#p5-immutable-content-reuse) measures reuse between scans that start at different times.
+[Metadata revalidation](#mount-local-metadata-revalidation) covers concurrent search, Git and compilation.
+Independent CLI mounts still use the original execution path. The
+[single-host acceptance plan](ACCEPTANCE.md) tracks remaining work.
+
+## Single layout results
+
+Release build at [ccade90c](https://github.com/NeverENG/oceanseek/commit/ccade90c735ec27d3badad94c730e63e61e6b1ce)
+on one Linux 6.12.123 arm64 guest, 6 vCPUs, 14 GiB, real FUSE and
+OceanSeek 4.6.3.1 in shared storage mode. The tenant already contained
+data. Commands ran serially between suites. Within each stress test the
+clients or sessions ran concurrently. All timings include local contention.
+
+**Functional checks.** Both batched and Full Direct Load passed all ten
+[scenarios](tests/acceptance.sh). The Linux build passed 51 library tests
+including the opt-in cases, one CLI unit test, 15 integration tests and
+eight CLI fault injections. The three-mount workload passed six runs.
+There were no OceanFS mounts or FUSE connections left at the end.
+
+A separate compatibility check used the previous dual-layout binary
+to import a legacy volume. The new CLI read it before catalog migration,
+rejected a writable mount, fork and premature import, then imported the
+read-only tree under a fresh name after migration. Forking, writing, deferred
+retirement, reusing the old name and recovering the old ID all passed.
+
+### CLI latency and storage
+
+One validated 32 MiB import per row. Each trial starts at CLI fork and ends after
+mount and the first verified 4 KiB read on a distinct child. The third row adds
+a physical inventory outside the timers on a separate fixture.
+
+| Loader | Import ms | MiB/s | Three first reads, ms | Median ms |
+|---|---:|---:|---|---:|
+| Batched | 2,043.56 | 15.66 | 32.73, 24.43, 24.57 | 24.57 |
+| Direct | 8,708.63 | 3.67 | 34.09, 55.49, 34.85 | 34.85 |
+| Direct with inventory | 6,214.95 | 5.15 | 34.97, 22.72, 27.58 | 27.58 |
+
+All runs kept **2,100 root entries, 2,101 root objects and zero delta
+rows** from one to four workspaces in the same store. Three sets of edits
+created six delta entries and twelve delta objects. Every manifest passed.
+In the third run the store had 25 visible SSTable blocks occupying
+33,669,417 bytes at all three checkpoints, including immediately after edits.
+This excludes memtables, logs, catalog space and later compaction. Unchanged
+visible bytes cannot establish free edits or a physical reuse percentage.
+Both loaders share the same fork path. Three forks per fixture cannot
+establish a latency bound or a loader advantage on later reads.
+
+[Fan-out](tests/fanout.py) ran eight CLI clients against one fresh 520-file
+root per trial. Each trial created 100 branches, raced eight more forks for
+one name, retired the original and dropped the 100 distinct branches.
+Exactly one contender won. Root counts stayed at 520 entries and 521
+objects. The surviving branch read back all files before its final drop
+removed the store, database and bindings. Fork timings here end at CLI
+exit and exclude mount. Drop timing excludes the last database deletion.
+
+| Run | 100 forks, s | Fork median ms | Fork p95 ms | Max ms | 100 drops, s |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0.447 | 32.961 | 47.315 | 54.255 | 0.476 |
+| 2 | 0.480 | 36.695 | 47.921 | 74.391 | 0.492 |
+| 3 | 0.502 | 35.451 | 76.792 | 194.619 | 0.466 |
+
+### Embedded runtime
+
+In the [100-session scan](#p2-in-flight-content-reads) each session verifies
+the same 384 inherited 1 KiB files in 24 groups. Comparing direct reads with in-flight
+coalescing in the same binary, the median of three trials changed from
+**2,400 to 55 content checkouts** and from 585.626 to 36.692 ms.
+The forced-overlap range case served 100 readers with one checkout.
+
+The [scheduler test](#p3-shared-execution) registered 1,000 children and
+opened 30 active sessions. It uses two Tokio workers and eight pool
+connections. These are in-process sessions. Real mounted workspaces still
+have FUSE callback threads. Each mode ran three trials of 2,152 operations.
+The point column is the median of the three within-run p99 values.
+
+| Mode | Wall ms | Shared scan ms | Point p99 ms | Threads |
+|---|---:|---:|---:|---:|
+| Threads | 520.962 | 407.247 | 22.291 | 80 |
+| Async | 489.760 | 332.352 | 21.088 | 4 |
+| Fair | 466.054 | 74.166 | 5.146 | 4 |
+
+Each run returned 1,984 pool leases. Fair scheduling peaked at eight
+running plans and 196,800 charged payload bytes. The scheduler only
+accounts for the payload it admits. The test process used 7,428 KiB PSS
+after registering 30 branches, 7,496 KiB after registering 1,000 and
+8,556 KiB after opening 30 sessions and warming the pool. These snapshots
+include the test harness. They do not estimate per-mount memory.
+
+In the [staggered scan](#p5-immutable-content-reuse) a 512 KiB content
+budget reduced median checkouts from 306 to 24 across 2,400 logical groups.
+Median elapsed time fell from 98.705 to 17.966 ms. This optional budget
+is local to one protected baseline.
+
+[Three real writable mounts](tests/runtime_workload.rs) run `rg -j4`,
+`git --no-optional-locks status` and `make -j4` concurrently, each with
+a different private header. The test verifies search results, exact Git
+output, isolated artifacts and the linked executable. The two sizes
+alternated for three trials each. Values are per-column medians. Pool
+returns count connection leases across all commands. One lease may carry
+several SQL statements. Earlier [before and after measurements](#mount-local-metadata-revalidation)
+isolate the metadata change.
+
+| Source paths | Pool returns | rg s | Git s | make s | Wall s |
+|---:|---:|---:|---:|---:|---:|
+| 384 | 1,912 | 0.343 | 0.552 | 2.868 | 2.868 |
+| 1,536 | 8,859 | 1.393 | 2.113 | 8.629 | 8.629 |
+
+<details>
+<summary>CLI and three-mount samples in execution order</summary>
+
+```csv
+loader,trial,fork_ms,mount_ms,read_ms,total_ms
+batched,1,16.917750,14.674667,1.141125,32.733542
+batched,2,12.836584,10.195416,1.397584,24.429584
+batched,3,10.686791,12.782334,1.104750,24.573875
+direct,1,22.932000,9.734292,1.419583,34.085875
+direct,2,27.531792,25.950667,2.009833,55.492292
+direct,3,24.770834,8.806291,1.276334,34.853459
+inventory,1,21.637959,12.019291,1.310459,34.967709
+inventory,2,8.341916,11.451292,2.927917,22.721125
+inventory,3,15.723584,10.360291,1.499292,27.583167
+```
+
+```csv
+paths,leases,rg_us,git_us,make_us,wall_us
+384,1873,342522,551513,2867506,2867581
+1536,8344,1461204,2189829,8629047,8629104
+384,1951,345079,556532,3090497,3090543
+1536,8859,1393276,2112606,8860598,8860650
+384,1912,328552,538811,2622057,2622101
+1536,8864,1374801,2028851,8348674,8348735
+```
+
+</details>
+
+**Reliability limit.** An earlier guest completed its functional and mixed
+runs, then reported ext4 inode checksum errors while MinIO was running and
+an arm64 kernel oops in `__switch_to`. That entire guest is excluded from
+the results above. On a fresh copy of the image we ran offline `e2fsck`,
+verified it again read-only and staged all binaries before boot. The rerun
+used the same OceanFS binaries. Kernel logs remained clear of these errors
+through the final sync. No cause has been established. See also
+the earlier [kernel incident](#silent-connections). Long-duration testing
+on an independent host and tenant failover remain open.
 
 ## Reproduce the timing run
 
-Use a disposable, empty MySQL-mode tenant, a Linux FUSE host and Python 3.12.
+Use a disposable MySQL-mode tenant, a Linux FUSE host and Python 3.12.
 Set `OCEANFS_URL` as in the [README](README.md). Run from `oceanfs/`.
 
 ```sh
 cargo build --release --locked
 python3 tests/benchmark.py target/release/oceanfs
+python3 tests/benchmark.py target/release/oceanfs --direct
 ```
 
 The script prints JSON lines including the fixture directory and workspace.
@@ -32,43 +178,49 @@ The script never recursively deletes a potentially mounted directory.
   operation involves a 4 KiB file. Verify each changed manifest and check
   the original again. Generation and full validation are outside timing.
 
-### Release build on Linux arm64
+### Inspecting the shared store
 
-Observed on Linux 6.12, 6 vCPUs, 14 GiB VM, real FUSE, OceanSeek 4.6.3.1
-in shared storage mode, three LogService processes and MinIO on the same
-host. The new tenant had 2 CPUs and 2 GiB. The first run used the normal
-synchronous CLI, default tenant settings and no measurement hooks.
+Set `OCEANFS_TENANT_SQL` to a local executable that runs one SQL argument
+in the same disposable tenant and prints headerless TSV. For example, use
+a protected client option file. Avoid credentials on command lines.
 
-Import took **1,646.90 ms (19.43 MiB/s)**. Timings include process startup
-and connection setup. All three manifests passed.
+```sh
+#!/bin/sh
+exec mysql --defaults-extra-file="$HOME/.my-bench.cnf" --batch --skip-column-names -e "$1"
+```
 
-| Trial | Fork ms | Mount ms | First read and compare ms | Total ms |
-|---|---:|---:|---:|---:|
-| 1 | 220.838 | 6.822 | 5.301 | 232.960 |
-| 2 | 155.713 | 5.829 | 6.141 | 167.684 |
-| 3 | 153.892 | 6.502 | 5.220 | 165.613 |
+```sh
+export OCEANFS_SAMPLE="$PWD/tests/blocks.py"
+python3 tests/benchmark.py target/release/oceanfs
+python3 tests/benchmark.py target/release/oceanfs --direct
+python3 tests/fanout.py target/release/oceanfs
+```
 
-Median **167.684 ms**. Fork accounts for 93% of the middle trial.
-This fixture gives little reason to complicate the FUSE read path.
+[blocks.py](tests/blocks.py) checks for a single store and counts root and
+delta rows before fork, after three forks and after edits. To also inspect
+visible SSTables on one observer, provide a separate `OCEANFS_SYS_SQL`
+wrapper for the sys tenant. Point `OCEANFS_SAMPLE` to an executable like
+this one, with `BLOCKS` set to the absolute path of `tests/blocks.py`.
 
-Two verification runs with the final CLI used the **populated** tenant.
-With shorter upload and checkpoint intervals, import reached 22.23 MiB/s
-and the median was 237.38 ms. After restoring the original settings, import
-took 1.622 s (19.73 MiB/s). The trials took 236.118, 165.662 and 390.223 ms
-(median 236.118 ms). Both passed all comparisons. These runs have different
-cache and background conditions from the empty-tenant run.
+```sh
+#!/bin/sh
+set -eu
+python3 "$BLOCKS" "$@"
+python3 "$BLOCKS" "$2" "$OBSERVER" "$RPC_PORT" "$USER_LS"
+```
+
+The hook runs outside the timed regions. It expects one LS with four
+tablets covering entries, files and LOB storage. It counts each complete
+macro-block ID once at its reported occupy size. Incomplete SSTable coverage
+fails the inventory. Batched imports may still be in memtables. No freeze
+or tenant-wide compaction is requested by these scripts.
 
 ## Shared workspace forks
 
-Use the same fixture and validation on both layouts. Set up the catalog as
-described under [upgrades](README.md#upgrading-an-earlier-draft). Leave
-`OCEANFS_SAMPLE` unset. The block inventory for native forks assumes four
-independent databases and cannot measure the layered layout.
-
-```sh
-python3 tests/benchmark.py target/release/oceanfs --layered
-python3 tests/benchmark.py target/release/oceanfs
-```
+**Historical comparison.** The [previous dual-layout build](https://github.com/NeverENG/oceanseek/blob/e14793c3a23f740b48fba18b8e352f0a0ea5e3ab/oceanfs/README.md)
+provided the native control below. The current CLI only creates layered
+workspaces. Use the earlier revision in a separate tenant to reproduce
+the control. The two builds must never manage the same live stores.
 
 Two pairs ran in opposite order on a populated disposable OceanSeek 4.6.3.1
 tenant, Linux 6.12.123 arm64, 6 vCPUs, 14 GiB, release build and real FUSE.
@@ -101,14 +253,519 @@ Dropping the original followed by four concurrent cleanup clients left no
 store registration. These are logical row counts. Physical bytes and
 post-compaction write amplification require separate storage measurements.
 
-The release build passed the 10-scenario walkthrough with both
-`--layered` and `--layered --direct`. During a later combined regression
+That release build passed the ten scenarios with both layered loaders. During a later combined regression
 run the guest kernel reported soft lockups across several CPUs. The guest
 stopped responding. The cause is unresolved. The interrupted run is excluded.
 A fresh disposable guest ran all 15 integration tests serially in 171.88 s,
 including three write/fork races and recovery after killing a mounted worker.
 This is functional coverage under a local workload. A long-running concurrent
 soak remains open.
+
+### P0 change tracking
+
+Compared `e14793c3` and P0 on a disposable OceanSeek 4.6.3.1 tenant,
+Linux 6.12.123 arm64, 6 vCPUs and 14 GiB. Both used debug builds and real
+FUSE mounts. A loopback TCP relay counted MySQL command types from mount
+through the final file operation, including the fork clients. Import,
+initial clean branch creation and cleanup ran outside the relay.
+Each run started on a fresh branch of the same layered import.
+
+| Workload | Build | COM_QUERY | COM_STMT_EXECUTE | COM_STMT_PREPARE | Distinct prepared SQL texts |
+|---|---|---:|---:|---|---:|
+| Mixed, four runs | Before | 87 | 247 | 55, 55, 55, 65 | 45 |
+| Mixed, four runs | P0 | 87 | 247 | 58, 66, 55, 55 | 45 |
+| 520 outputs, one run | Before | 2,105 | 5,794 | 108 | 60 |
+| 520 outputs, one run | P0 | 2,105 | 5,794 | 108 | 60 |
+
+The mixed run listed and read 12 files, wrote 16 small outputs in two
+groups, appended and forked after each group, replaced one output by rename,
+unlinked another and verified the resulting bytes. The order was ABBA twice.
+The larger run wrote numbered nonempty files under an inherited directory.
+After files 1, 256, 512 and 520 it forked and used direct reads to check
+the first output, latest output and an inherited file. It then overwrote
+the inherited file and checked its bytes and the output count.
+
+The [change record](src/layer/mount.rs) uses the existing transaction results.
+Both workloads had identical query and execution counts across builds.
+Repeated prepares varied on the mixed workload, so total wire traffic can
+vary even with the same set of statements. These counts do not measure
+latency or cross-mount read sharing. The separate [shadow test](src/session/shadow.rs)
+checks classifications against known bytes from ordinary full-view reads.
+
+### P1 baseline protection
+
+On the same Linux arm64 and OceanSeek 4.6.3.1 setup, the
+[`layered_baseline_mount` test](tests/oceanseek.rs) used a real FUSE
+connection and a loopback MySQL relay. Starting a batch from a known
+binding ID issued the ordinary clean fork transaction. The relay observed
+`START TRANSACTION`, a locking read of the source, the child insert and
+`COMMIT`. No extra lookup established the pin.
+
+After a private write, two 4 KiB direct reads on the same open descriptor
+each issued one `SUBSTR` execution. The first used R. After closing the
+batch and deleting the source binding, the second used H and R. Each SQL
+shape needed one prepare on the test pool. There was no catalog probe or
+retry for either read. A separate [controlled test](src/session/baseline/tests.rs)
+held a query open across another fork and verified reclamation of the old S.
+
+The 520-output workload above also ran three times per build on ordinary
+CLI mounts, in P0, P1, P1, P0, P0, P1 order. This checks the default path
+including the mount lookup and worker lifetime changes. CLI mounts do
+not attach to an in-process batch.
+
+| Build | COM_QUERY per run | COM_STMT_EXECUTE per run | COM_STMT_PREPARE | Distinct prepared SQL texts |
+|---|---:|---:|---|---:|
+| P0 | 2,105 | 5,794 | 105, 109, 108 | 60 |
+| P1 | 2,105 | 5,794 | 108, 108, 108 | 61 |
+
+The mount now checks publication with a locking read in place of its
+previous catalog lookup. This distinguishes its SQL text from the ordinary
+fork lookup. The median prepare count was 108 for both builds. The sample
+does not establish constant packet counts or a throughput improvement.
+
+During the first full regression, other workloads ran on the same guest.
+All six layered integration tests passed. Four subsequent native tests
+failed while creating their fixtures with OceanSeek error 4009. The
+observer logged tenant metadata and log object write timeouts, followed
+by an AIO submission failure with errno 110. Retrying those four tests in
+the same guest failed again. On a fresh copy of the test guest, the same
+binaries passed all 16 integration tests serially in 195.52 s with no
+concurrent benchmarks. The cause of the earlier storage failure remains
+unresolved.
+
+### P2 in-flight content reads
+
+The [scan test](src/session/baseline/tests/scan.rs) forks 100 workspaces from
+one clean R and opens a writable session for each. Even and odd workers
+modify different files with unique bytes. Each checks a mixed read of its
+own edit, the other inherited file and one shared source file. Timed scans
+cover 384 unchanged files of 1 KiB each. Every worker verifies all IDs
+and bytes. The two private-edit targets are outside the timed set.
+
+Run on Linux with a disposable OceanSeek tenant and `OCEANFS_TEST_URL` set.
+
+```sh
+cargo test --release --locked --lib shared_scan -- --ignored --nocapture
+cargo test --release --locked --lib shared_direct_mounts -- --ignored
+cargo test --release --locked --lib last_reader_discards -- --ignored
+cargo test --release --locked --lib failed_batch_is_shared_once -- --ignored
+```
+
+Linux arm64, 6 vCPUs, 14 GiB VM, OceanSeek 4.6.3.1, release build, same
+eight-connection pool throughout. P1 calls the protected view directly.
+P2 calls the session's [in-flight path](src/session/baseline/flights.rs)
+in the same binary. Each session runs on one caller thread. A single
+barrier starts the scan, with no per-group synchronization or artificial
+delay. The timer covers the first worker starting through the last worker
+finishing byte verification. It excludes thread creation, setup, path
+resolution and cleanup. The order was P1, P2, P2, P1, P1, P2 at each
+concurrency. Columns report independent medians of three runs.
+
+| Sessions | Path | Logical 16-file groups | Checkouts and content executions | Wall ms | Group p50 ms | Group p99 ms |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | P1 | 24 | 24 | 9.531 | 0.355 | 0.869 |
+| 1 | P2 | 24 | 24 | 7.842 | 0.304 | 0.710 |
+| 10 | P1 | 240 | 240 | 55.749 | 2.197 | 4.095 |
+| 10 | P2 | 240 | 30 | 10.138 | 0.343 | 1.156 |
+| 100 | P1 | 2,400 | 2,400 | 572.312 | 23.061 | 29.545 |
+| 100 | P2 | 2,400 | 52 | 28.226 | 1.061 | 2.832 |
+
+At 100 sessions the P1 samples took 572.312, 561.499 and 573.692 ms.
+P2 took 28.226, 28.200 and 30.453 ms with 50, 52 and 73 executions.
+That is a **97.8% reduction in median content executions** and a **20.3×**
+ratio of median elapsed times on this synchronized workload. Later callers
+can miss a completed group. There is no persistent shared result cache.
+A repeat during the full test suite gave 100-session medians of 687.663 ms
+and 29.417 ms, with 43, 39 and 31 P2 executions. One individual P1
+single-session scan in that repeat took 112.837 ms. A single session
+saved no SQL. These short runs cannot establish a
+single-session speedup or predict staggered scans, compilation, or real
+`rg` throughput on 100 FUSE mounts.
+
+Each successful timed checkout executes one content statement. In two
+separate checks, a loopback relay matched prepared statement IDs to MySQL
+commands. Across 18 scans per run it counted 8,273 and 8,244 executions of
+the 16-key query, exactly matching reported checkouts in each run. This
+pool configuration also issued a prepare for each execution. Each run
+issued 100 three-key executions for 100 mixed requests. The second run
+also checked three overlapping four-key requests and observed one six-key
+execution. Counts exclude catalog, metadata, session initialization and
+resets. Relay timings are excluded from the table. An execution count
+does not measure physical storage reads.
+
+On a separate clean R with 384 files, `EXPLAIN EXTENDED` on the
+[existing small-file query](src/object.rs) with literal IDs 2 through 17
+and on a direct `layer_id=0` query both showed `TABLE GET`, point ranges
+on `(layer_id, id)` and no index back. This is consistent with OceanSeek's
+[iterator selection](../src/storage/access/ob_table_scan_iterator.cpp#L283-L285).
+It does not establish the runtime storage iterator or the plan for R plus S.
+
+Further checks deliberately held the pool until every subscriber arrived.
+Both two and 100 sessions requesting the same range used one checkout. Two real read-only FUSE mounts in one process issued overlapping
+`O_DIRECT` reads at offset 4,096 and shared one 4 KiB fetch. The coordinated
+checks establish overlap independently of the timing experiment.
+
+### P3 shared execution
+
+The [mixed test](src/session/scheduler/tests/mixed.rs) creates **1,000
+children of one clean baseline**, verifies the catalog count, opens 30
+sessions and leaves 970 unmounted. It deletes the fixtures on success.
+Run on Linux with `/proc` and a disposable tenant, from `oceanfs/`.
+
+```sh
+cargo test --release --locked --lib mixed_load -- --ignored --nocapture
+```
+
+The release run used a Linux arm64 VM with 6 vCPUs and 14 GiB of RAM,
+OceanSeek 4.6.3.1, two Tokio worker threads and a warmed eight-connection
+pool. The following operations ran together after one start barrier.
+
+| Workspaces | Work per workspace | Logical operations |
+|---:|---|---:|
+| 2 | 24 concurrent callers each reading a private 32 KiB file 32 times | 1,536 |
+| 8 | Scan 384 inherited 1 KiB files in 24 groups of 16 | 192 |
+| 16 | Read 64 private bytes 24 times with a 2 ms sleep between requests | 384 |
+| 4 | Commit ten two-byte overwrites of a private 32 KiB file | 40 |
+
+Every session had a private edit before timing. The test checks read IDs
+and contents, confirms each write completed and reads back each writer's
+last value. Setup, final verification and cleanup are outside the timer.
+The three modes use the **same binary, data, pool, P2 coalescing and async
+session operations**. Threads drives 76 request streams on separate caller
+threads. Async drives them on the two Tokio workers. Fair adds
+[workspace scheduling](src/session/scheduler.rs) to Async. Its total limits
+are 256 logical requests, 8 physical plans and 512 KiB of file payload.
+Per-workspace limits are 32 requests, 2 plans and 128 KiB. These are
+experiment settings. Standalone mounts keep their existing process model.
+
+| Median of three runs | Threads | Async | Fair |
+|---|---:|---:|---:|
+| Entire workload ms | 502.937 | 464.674 | 456.524 |
+| Logical operations/s | 4,279 | 4,631 | 4,714 |
+| Last shared scan finished ms | 409.294 | 367.651 | 93.121 |
+| Point read p50 ms | 16.666 | 14.649 | 3.582 |
+| Point read p99 ms | 21.871 | 24.069 | 5.896 |
+| Slowest committed write ms | 44.368 | 44.366 | 32.388 |
+| Pool leases returned | 1,984 | 1,984 | 1,984 |
+| Highest sampled pool waiters | 68 | 68 | 7 |
+| Process threads at start | 80 | 4 | 4 |
+| Process PSS at start, KiB | 14,716 | 12,724 | 12,724 |
+| Process CPU ticks | 28 | 19 | 20 |
+
+At the same worker count, scheduling reduced point p99 by **75.5%** and
+time to finish the eight scans by **74.7%**. The 1.8% difference in total
+elapsed time is small relative to run-to-run variation. CPU time rose by
+one tick versus Async. This workload primarily shows isolation. All nine
+runs returned 1,984 leases after pool resets drained. Of these, 1,960
+served private reads or writes, leaving 24 for 192 shared scan groups.
+A transaction can execute multiple statements per lease.
+
+At 30 and 1,000 registered children the process had four threads and PSS
+of 7,072 and 7,124 KiB respectively. With 30 sessions open it had four
+threads and 8,228 KiB PSS. The scheduler had no entries at rest. These
+snapshots include allocator history, the test's list of names and IDs and
+the shared pool. They do not measure per-workspace memory or peak RSS.
+The Fair runs reached exactly eight simultaneous physical reservations
+and 196,800 bytes of reserved file payload. The latter is a bound on
+in-flight file requests, separate from metadata, result delivery and
+kernel pages. Pool waiters are sampled after each operation, so brief
+spikes can be missed.
+
+This is a session-level experiment. The 76 caller threads model synchronous
+contention. Actual FUSE uses its own callback threads. A separate two-mount
+test exercises sharing with one physical slot. P4 covers uncertain commits
+on writable mounts. Sustained builds remain untested.
+
+<details>
+<summary>Raw runs in execution order</summary>
+
+Durations use microseconds. CPU ticks are process user plus system ticks
+from `/proc/self/stat`. The last two columns are scheduler high-water marks
+and are zero when scheduling is disabled.
+
+```csv
+mode,elapsed_us,scan_us,point_p50_us,point_p99_us,slowest_write_us,leases,threads,pss_kib,cpu_ticks,pool_waiters,plans,payload_bytes
+Threads,742242,594259,26221,45077,60441,1984,80,12644,34,68,0,0
+Async,457776,363850,14649,19330,39774,1984,4,12648,18,68,0,0
+Fair,478673,93121,3743,5903,33317,1984,4,12720,20,7,8,196800
+Async,464674,367651,14533,24069,44366,1984,4,12724,19,68,0,0
+Fair,449148,87313,3479,5623,29764,1984,4,12724,20,7,8,196800
+Threads,502937,409294,16454,21871,44368,1984,80,14716,28,68,0,0
+Fair,456524,97267,3582,5896,32388,1984,4,12724,19,7,8,196800
+Threads,496228,399003,16666,21347,43218,1984,80,14860,28,68,0,0
+Async,489828,390017,15937,25043,44576,1984,4,12724,19,69,0,0
+```
+</details>
+
+### P4 writable mount isolation
+
+Two real writable mounts shared one Tokio runtime, one baseline and one
+two-connection data pool on Linux 6.12.123 arm64 and OceanSeek 4.6.3.1.
+Each mount had four FUSE threads and at most one physical turn. The
+two-connection limit covers the runtime pool. The fixture CLI and
+independent catalog checks used their own connections. The
+[release test](tests/oceanseek/isolation.rs) and [loopback relay](tests/faults.py)
+ran five consecutive times on a disposable plaintext TCP tenant with
+writable fusectl. Run from this directory with `OCEANFS_TEST_URL` set.
+
+```sh
+for round in 1 2 3 4 5; do
+    cargo test --release --locked --test oceanseek layered_commit_isolation \
+        -- --ignored --nocapture || break
+done
+```
+
+The relay identified A by the binary volume ID in the binding lock,
+then held the chosen packet. We waited for at least three kernel requests
+on A (append, another inode's write and directory sync). B appended a byte,
+synced, read the result and checked a second file before A's write returned.
+B repeated that work after the fault without reopening its original writer.
+
+| Packet withheld from A's transaction | A median until all three calls failed | B median while A waited (range) | A log after remount |
+|---|---:|---:|---|
+| Outbound COMMIT | 119.5 ms | 94.9 ms (93.0–115.6) | `base` |
+| Successful COMMIT response | 67.4 ms | 26.6 ms (22.8–32.5) | `baseA` |
+| Successful response past the 2 s deadline | 2,001.7 ms | 26.1 ms (20.0–32.4) | `baseA` |
+
+The first case includes B's first private write. The relay deliberately
+waited for B before closing A's socket in the first two cases. A's times
+include this coordination. These samples measure progress during a fault
+and cannot estimate production latency or the overhead of direct I/O.
+
+All 15 uncertain commits sealed A. Its queued edit never appeared. Reads
+through a previously warmed descriptor, metadata reads and subsequent
+writes failed. Retirement was blocked until unmount. Reusing the path was
+blocked until the old fuser handle was joined. Each remount verified the
+exact bytes and a new private write. Five lost allocator responses and five
+dropped binding lock requests left the session usable. The two unused
+ranges per trial remained gaps, and the next confirmed edit used the next
+range. No mounts or fusectl connections remained after the five runs.
+
+Three earlier failures changed the implementation.
+
+- A held the Store counter lock until COMMIT. With two cold writers B
+  timed out, while an already allocated B progressed. Shared writers now
+  reserve a range via one autocommit UPDATE before the file transaction.
+- Aborting a connection still let an old descriptor read eight resident bytes.
+  The isolated path now bypasses the kernel page cache and sets metadata
+  and entry TTLs to zero. CLI measurements below use their original caches.
+- Reusing the directory before the old fuser handle dropped allowed a late
+  unmount to detach its successor. The directory lock now spans handle teardown.
+
+In a separate startup check, removing fusectl in the disposable guest
+prevented admission and left no OceanFS mount. These tests cover one
+connection failure at a time. Whole-process failure, tenant failover,
+shared pool exhaustion and network partitions remain outside this result.
+
+### P5 immutable content reuse
+
+The pathname measurements below predate [mount-local metadata
+revalidation](#mount-local-metadata-revalidation). On current shared
+writable mounts, resetting the content budget leaves the local name
+and attribute window intact.
+
+The [scan tests](src/session/baseline/tests/scan.rs) compare the same release
+binary with the batch cache disabled and enabled. Both use the same protected
+baseline and P2 in-flight coalescing. The cache starts empty in each trial.
+Tests ran on Linux 6.12.123 arm64 and OceanSeek 4.6.3.1 in a disposable guest.
+Set `OCEANFS_TEST_URL` to the test tenant. The second test requires writable
+fusectl. The budgets are experimental settings. Retention defaults to zero.
+
+```sh
+cargo test --locked --release --lib shared_scan -- --ignored --nocapture
+cargo test --locked --release --lib cached_mounts -- --ignored --nocapture
+```
+
+**Staggered reads.** The 100 workspaces ran in ten successive waves of ten
+sessions. Each session read the same 384 immutable 1 KiB files in groups of
+16 and checked every byte. The sessions also had separate private edits.
+There were 2,400 logical groups, eight pool connections and no pauses inside
+a wave. Timing includes thread launches and checks. Group p99 covers the
+read call. The benchmark uses the session API without a FUSE mount.
+
+| Median of three trials | In-flight only | With 512 KiB | Reduction |
+|---|---:|---:|---:|
+| Physical content checkouts | 292 | 24 | 91.8% |
+| Elapsed | 123.00 ms | 16.82 ms | 86.3% |
+| Group p99 | 1.522 ms | 0.636 ms | 58.2% |
+
+A checkout corresponds to one content query here. The shared files fit
+in the budget. With retention each distinct group ran once. Without it,
+the result depends on timing within the wave. The three counts were 279,
+344 and 292. An earlier development run had 252, 267 and 256.
+
+**Two writable mounts.** Two real FUSE mounts used the same WorkspaceRuntime,
+with two physical slots and one per workspace. Each mount read the same 64
+files sequentially. The kernel used direct I/O and zero metadata TTLs in
+both modes. The first two rows use 2 KiB `pread` requests on open descriptors.
+The third row starts with an empty batch cache again and calls `fs::read`
+by pathname for all 128 reads. Each trial checked the bytes.
+
+| Median of three trials | Content checkouts off → on | Elapsed off → on | Time reduction |
+|---|---:|---:|---:|
+| First pass over open files | 128 → 64 | 37.92 → 23.05 ms | 39.2% |
+| Repeated pass on the same descriptors | 128 → 0 | 40.06 → 3.59 ms | 91.1% |
+| Open, read and close by path | 256 → 64 | 235.96 → 174.67 ms | 26.0% |
+
+The pathname test also sampled all pool returns after the recycler drained.
+Total leases fell from 644 to 452 (29.8%). The remaining 388 non-content
+leases include name and attribute checks. A path read requests the exact
+file length and then probes EOF. The [prefix query](src/object.rs) projects
+the stored length alongside the bytes. It can therefore answer EOF locally
+after one successful query. A separate warm-path experiment using already
+populated content observed 388 total leases.
+
+A development comparison alternated builds with and without the callback
+fast path, nine samples per build. With retention and warm descriptors,
+median time for 128 reads went from 8.31 to 3.29 ms. That comparison
+predates the exact-length projection. Timings varied with guest load.
+A separate run of the final binary recorded a 131 ms hot pass and a 1.2 s
+uncached pathname pass. Query counts were stable on the two mounts.
+These small working sets do not establish a general speedup for builds,
+Git, streaming files or workloads larger than the cache.
+
+<details>
+<summary>Final regression trials in execution order</summary>
+
+Each row pairs the corresponding trial number from the two independent
+tests. Times are microseconds. The first and repeated passes use open files.
+
+```csv
+retention,wave_queries,wave_us,wave_p99_us,first_us,repeated_us,path_us,path_leases
+off,279,115151,1344,41072,40062,216187,644
+on,24,16190,636,23046,3585,178227,452
+on,24,18542,696,21612,4039,151003,452
+off,344,147701,2159,37922,42550,237480,644
+off,292,122998,1522,37195,37505,235962,644
+on,24,16821,536,28585,2815,174674,452
+```
+
+</details>
+
+### Mount-local metadata revalidation
+
+**Where the 388 leases went.** For the [P5 pathname test](#p5-immutable-content-reuse),
+two shared writable mounts each opened the same 64 files. After the
+initial opens, each trial reset the content cache to 128 KiB and called
+`fs::read` on all 128 paths. Temporary counters on FUSE callbacks,
+`Namespace::probe` and `Object::stat` isolated the sources of the pool
+returns. The number of callbacks stayed the same.
+
+| Reopen step | FUSE requests | Before, metadata queries | After, metadata queries |
+|---|---:|---:|---:|
+| Parent GETATTR | 128 | 128 | 0 |
+| File GETATTR | 256 | 256 | 0 |
+| LOOKUP | 128 | 4 | 0 |
+| OPEN | 128 | 0 | 0 |
+| Total | | 388 | 0 |
+
+With [default permissions](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/dir.c#L1430-L1457),
+Linux checks expired attributes during path traversal. A file can require
+additional GETATTR requests around open and stat. The counts above are
+observations for this kernel and caller. An open pins the inode locally.
+The linked files needed no cleanup SQL on release.
+
+On **initial** open, the two mounts went from 260 metadata queries
+(256 stats and four ordered range probes) to six (two root stats and
+the same four probes). On reopen, both builds issued 64 content queries.
+Total pool returns fell from 452 to 64. The median of six instrumented
+reopens per build fell from 147.32 to 43.33 ms (70.6%). The runs used
+before/after/after/before order with three cache resets per run. The
+[regression test](src/session/baseline/tests/scan.rs) checks that warm
+reopens need only the content leases, including with P5 disabled.
+
+**Three simultaneous mounts.** The [opt-in workload](tests/runtime_workload.rs)
+creates a Git repository, imports it into a disposable tenant, forks three
+workspaces and mounts them in one process. Each edits the same tracked
+header to a distinct value before a barrier. The timed region runs
+`rg -j4`, `git --no-optional-locks status --porcelain=v1 -uall` and
+`make -s -j4` concurrently, one command per mount. GCC reads 12 C units
+and 372 small headers, writes objects to its own mount and links a program.
+Checks cover the 384 search matches, private marker, exact status output,
+isolated build products and the linked executable's exit code. The binary
+is copied to a local directory for execution. Setup, validation, pool drain
+and teardown are outside timing.
+
+The baseline was the P5 working tree with the new workload harness copied
+in before the metadata changes. Both release builds used two Tokio workers, eight
+database connections, up to four physical operations per workspace and a
+512 KiB P5 content budget. Each trial started with new mounts and a new
+batch. Linux 6.12.123 arm64, six vCPUs, 14 GiB guest, OceanSeek 4.6.3.1,
+ripgrep 14.1.1, Git 2.49.1, GNU Make 4.4.1 and GCC 14.2.0.
+Run on a Linux test host with writable fusectl and `OCEANFS_TEST_URL` set.
+
+```sh
+cargo test --locked --release --lib cached_mounts -- --ignored --nocapture
+cargo test --locked --release --test runtime_workload -- --ignored --nocapture
+```
+
+| Median of five trials per build | P5 baseline | With local revalidation | Reduction |
+|---|---:|---:|---:|
+| Pool returns across all three commands | 19,900 | 2,015 | 89.9% |
+| rg | 3.131 s | 0.358 s | 88.6% |
+| git status | 4.742 s | 0.595 s | 87.4% |
+| make | 5.544 s | 3.013 s | 45.7% |
+| Wall time for the three commands | 5.544 s | 3.013 s | 45.7% |
+
+A separate instrumented pair recorded 8,168 LOOKUP and 10,383 GETATTR
+callbacks on **each** build. Name probes fell from 8,043 to 382 and
+single-object stats from 10,383 to 15. Both recorded 45 page queries,
+13 previews and 18 dot lookups. The mixed workload measures pool returns
+because a write transaction can run many SQL statements on one lease.
+It does not count physical storage reads. The build finished last
+in each 384-file trial. These measurements cover a generated source tree that
+fits the local window. Sustained churn, other kernels and separate CLI
+processes can behave differently.
+
+<details>
+<summary>Uninstrumented mixed trials in execution order</summary>
+
+```csv
+build,leases,rg_us,git_us,make_us,elapsed_us
+before,19881,3130807,4741583,5438492,5438553
+after,1884,350794,542813,3085830,3085881
+after,1985,341730,535837,2944379,2944423
+before,19903,3099738,4635342,5544346,5544397
+before,19900,3113940,4706517,5404501,5404564
+after,2023,379440,595407,3013171,3013226
+after,2015,358206,604043,2838301,2838371
+before,19923,3652494,5258393,6262164,6262280
+before,19865,3903790,5727009,6184147,6184202
+after,2086,420540,679070,3394139,3394225
+```
+
+</details>
+
+**More names than the window holds.** A second series expanded the same
+fixture to 48 translation units and 1,488 headers, for 1,536 source paths
+per fork. Each mount can retain 1,024 positive bindings and 1,024 attribute
+records. Reproduce with `OCEANFS_TEST_UNITS=48` on the mixed workload.
+All other code and budgets stayed fixed. The byte content still fits
+the P5 budget. This series exercises metadata turnover across directories,
+not a working set of large files.
+
+| Median of three trials per build | P5 baseline | With local revalidation | Reduction |
+|---|---:|---:|---:|
+| Pool returns | 88,776 | 8,235 | 90.7% |
+| rg | 17.334 s | 2.201 s | 87.3% |
+| git status | 27.031 s | 3.388 s | 87.5% |
+| make | 22.581 s | 11.129 s | 50.7% |
+| Wall time | 27.031 s | 11.129 s | 58.8% |
+
+<details>
+<summary>Expanded trials in execution order</summary>
+
+```csv
+build,leases,rg_us,git_us,make_us,elapsed_us
+before,88565,18560306,29759864,23484745,29759966
+after,8235,2200559,3388158,12221685,12221757
+after,8345,2035717,3195151,10156195,10156306
+before,88776,17242770,25531742,22105169,25531814
+before,90031,17334051,27031046,22581157,27031127
+after,8172,2475777,3709036,11128553,11128671
+```
+
+</details>
 
 ## Recursive walks on fresh mounts
 
@@ -393,7 +1050,7 @@ These disconnect cases do not model tenant failover.
 
 ### Uncertain layered fork publication
 
-With `--layered`, two extra trials put the fork CLI behind the relay and
+Two extra trials put the fork CLI behind the relay and
 leave the parent directly connected. The parent opens `log`, appends `A`,
 runs a fork and appends `B` through the same descriptor after the fork
 command reports failure. A fresh child mount verifies the bytes.
@@ -470,308 +1127,12 @@ closing them only the root remained. Tracking writable lookup references
 can defer deletion until FORGET and adds an entry per referenced inode
 in the existing reference map. Read-only mounts skip this accounting.
 
-## Detached object recovery
+## Earlier storage and recovery experiments
 
-On Linux 6.12 and OceanSeek 4.6.3.1, the native `detached_file_recovery`
-test kept a 1 MiB + 1 byte file open across unlink, same-name recreation
-and fork. The child had no old file or marker before its first mount.
-The parent descriptor still supported reads and writes. After SIGKILL,
-the source retained the old row until remount. With two independent opens,
-reclamation waited for the final handle and lookup reference.
-
-Observed `EXPLAIN` operators on this fixture for the [volume SQL](src/volume.rs)
-were as follows. Plans can vary with statistics.
-
-| Path | entries | files |
-|---|---|---|
-| Clean mount probe | TABLE RANGE SCAN on parent 0 | No access for this probe |
-| Last release | TABLE GET | TABLE GET |
-| Recovery batch | TABLE RANGE SCAN through the last selected key | TABLE GET via nested loop |
-
-A separate stress run held 130 replaced files and one removed directory
-open. The child kept only the root and one linked file after three batches.
-After an external lazy unmount, both remount and deferred drop failed while
-the descriptors remained usable. After closing them, read-only remount
-succeeded. A separate SIGKILL followed by a read-only remount reduced the
-source file count from three to two and preserved the linked file. These
-checks measure logical rows, not bytes reclaimed by compaction.
-
-## Storage experiment
-
-Measure the physical IDs referenced by the four volume databases on one
-observer and one user log stream. Count each complete `macro_block_id` once
-at its reported `occupy_size`, including data and metadata blocks for
-`entries`, `files` and both internal LOB tablets. The
-[virtual table](../src/observer/virtual_table/ob_all_virtual_tablet_sstable_macro_info.cpp#L460)
-prints the full identity. The block index alone is insufficient.
-Reuse is the fraction of child reference bytes whose IDs also occur on
-the base. It is measured independently of net storage growth.
-
-This measures visible SSTable occupancy. It excludes memtables, logs,
-catalog, allocator slack, replicas and obsolete objects awaiting GC.
-It cannot predict billed object storage. The view can include old versions,
-and the set changes during compaction. Never infer zero growth from absent
-child tablets.
-
-| Source when forked | Before B | Forked B | Edited B | Fork delta B | Edit delta B | Sum B | Child reuse at fork |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Private blocks after minor freeze | 33,704,457 | 134,813,826 | 134,819,708 | 101,109,369 | 5,882 | 101,115,251 | 0% |
-| Shared Major present | 67,370,101 | 67,370,101 | 67,375,988 | 0 | 5,887 | 5,887 | 100% |
-
-These are separate diagnostic runs with the same input and edits. The
-private run grew from 25 to 100 distinct blocks. A sample while fork tasks
-were pending still showed only the 25 parent blocks. The edited reading
-was repeated after flush, before later compaction changed the inventory.
-
-The second run waited **242 s** between import and the initial sample
-after requesting a tenant major freeze. The four source tablets had shared
-Major blocks while tenant compaction was still running. The base retained
-25 private and 25 shared blocks. All 100,996,923 child reference bytes
-matched base IDs. After edits 137 references mapped to 62 unique blocks.
-The edited inventory was unchanged after tenant compaction finished.
-The second run's import took 1.535 s and median fork-to-read took 1.063 s
-under compaction load. The extra preparation and retained source bytes
-matter when comparing end-to-end cost.
-
-A separate second-generation probe used one edited child of the private
-run as a source. Three more children matched it byte for byte. Seventeen
-blocks (25,191,368 bytes) occurred in all four volumes. The children reused
-75,574,104 of 101,085,447 referenced bytes (74.76%). This is useful for
-repeated branching from an existing stable snapshot.
-
-[Major and Minor selection](../src/storage/ddl/ob_tablet_fork_task.cpp#L925)
-checks shared storage, SCN, unresolved rows and the upper transaction version.
-A private or unsafe Minor goes through rewrite. A commit or a minor freeze
-alone cannot guarantee reuse. Keep compaction outside normal import and fork.
-
-### Collect the three samples
-
-`tests/blocks.py` is read-only and targets this version's internal views.
-Set `OCEANFS_TENANT_SQL` and `OCEANFS_SYS_SQL` to two local executable
-wrappers. Each accepts a single SQL argument and prints headerless TSV.
-Use the benchmark tenant for the first and the same cluster's sys tenant
-for the second. An example wrapper with an existing protected client file
-is shown below. Use separate client files for the two roles.
-
-```sh
-#!/bin/sh
-exec mysql --defaults-extra-file="$HOME/.my-bench.cnf" --batch --skip-column-names -e "$1"
-```
-
-Supply the generated base name, observer IP, RPC port and user LS ID.
-The probe expects an unpartitioned schema on a single LS. It fails closed
-on missing tablets or conflicting sizes. Never combine different observers.
-
-```sh
-python3 tests/blocks.py "$base" 10.0.0.1 2882 1001
-```
-
-For an instrumented run, set `OCEANFS_SAMPLE` to an executable. It receives
-`before`, `forked` or `edited` as argument 1 and the generated name as argument
-2. The driver waits for the hook outside the timed operations. A minimal
-manual sampling hook for an isolated lab is below. Set `BLOCKS` to the
-absolute path of the probe and set the three endpoint variables.
-
-```sh
-#!/bin/sh
-set -eu
-echo "Wait for $1 on $2. Press Enter when ready to sample." >&2
-read -r answer
-python3 "$BLOCKS" "$2" "$OBSERVER" "$RPC_PORT" "$USER_LS"
-```
-
-1. In a separate lab admin session, request a minor freeze after import for
-   the private run. For the older compaction experiment request a major freeze instead and
-   verify shared Major IDs on the source tablets. Check the ID types in
-   `__all_virtual_tablet_sstable_macro_info` using the query in the probe.
-   These tenant-wide operations can affect unrelated workloads.
-2. Wait for the tenant's fork tasks in `__all_virtual_ddl_task_status`
-   (types 1019 and 1020 in this build) to drain. Confirm all tablets have
-   landed before sampling.
-3. After edits request a minor freeze. Repeat the inventory until the edits
-   are on disk and counts settle. An initial five-second wait missed the
-   edits in the private run. Record the sampling window. Use differences
-   of `unique_bytes` for the two deltas.
-
-## Full Direct Load
-
-Run the same fixture twice, first with the ordinary command above, then with
-the optional [direct importer](src/import/direct.rs).
-
-```sh
-python3 tests/benchmark.py target/release/oceanfs --direct
-```
-
-Both runs used the same release binary, Linux guest and populated 4.6.3.1
-tenant. They ran consecutively, including the edit and validation phase.
-Both used TCP (`prefer_socket=false`). In this isolated lab the upload
-interval was 5 s, checkpoint interval 1 min and `direct_load_allow_fallback`
-was false. No tenant major freeze was requested. The tenant's frozen SCN
-remained 1. These are single imports with three forks each.
-
-| Import path | Import s | MiB/s | Fork through first correct read, ms | Median ms |
-|---|---:|---:|---|---:|
-| Batched INSERT and LOB append | 1.816 | 17.62 | 295.16, 248.59, 200.64 | 248.59 |
-| Full Direct Load | 5.508 | 5.81 | 206.19, 276.01, 139.90 | 206.19 |
-
-The small fixture cost an extra 3.69 s to load directly. The latency
-samples overlap. Do not extrapolate a first-read speedup from these
-medians. The repeatable difference was in the blocks the forks referenced.
-
-| Import path | Unique B before | After three forks | After edits | Child reuse at fork |
-|---|---:|---:|---:|---:|
-| Batched INSERT and LOB append | 33,703,043 | 134,809,831 | 134,815,703 | 0% |
-| Full Direct Load | 33,663,763 | 33,663,763 | 33,669,643 | 100% |
-
-Use the [sampling hook](#collect-the-three-samples). Before the first fork,
-request a minor freeze only for the ordinary path and wait for all four
-source tablets. The direct path needs no freeze here. Check
-`base_shared_major_blocks` against `base_blocks` in the probe output.
-The ordinary source had 0 of 25, the direct source 25 of 25, including
-LOB Meta and Piece. After fork DDL drained, 100 references mapped to
-100 and 25 unique blocks respectively. For both runs request a minor
-freeze after edits and repeat each inventory after two seconds to confirm
-stability. All waits and probes are outside the CLI timers. This measures
-SSTable occupancy with the exclusions in the storage experiment.
-The three direct branches shared all 100,991,289 referenced bytes.
-Their edits added 5,880 B. The ordinary branches and edits together
-added 101,112,660 B.
-
-### LOB-heavy input
-
-A separate 256 MiB test used eight 24 MiB files and 64 one MiB files.
-To regenerate the source in an empty directory, use Python 3.12.
-
-```python
-import random
-from pathlib import Path
-
-rng = random.Random(15)
-for prefix, count, size in (("b", 8, 24), ("f", 64, 1)):
-    for i in range(count):
-        Path(f"{prefix}{i}").write_bytes(rng.randbytes(size << 20))
-```
-
-Time the CLI through successful publication, mount the result and compare
-all file SHA-256 digests with the input outside the timer. Use a fresh
-volume each time. The first direct attempt hit the 10 s query timeout
-during commit and left the name unpublished. The CLI now requests
-`QUERY_TIMEOUT(600000000)` for each LOAD only. The 32 MiB runs above
-predate this hint. No tenant setting needs to change for the longer timeout.
-
-| Order | Ordinary s (MiB/s) | Full Direct Load s (MiB/s) |
-|---|---:|---:|
-| Ordinary then direct, successful attempts | 21.73 (11.78) | 14.76 (17.35) |
-| Direct then ordinary | 39.85 (6.42) | 13.66 (18.75) |
-
-The longer statement budget allowed the load to complete. Times exclude the
-failed attempt. Background fork and deletion tasks overlapped some imports.
-Treat these as observations on this deployment. The first successful direct
-volume and one fork matched the input. Of its 156 shared Major blocks, 150
-belonged to LOB Piece. The child matched all 268,854,613 referenced bytes
-by full physical ID. This is a separate two-volume probe using the same
-inventory query with the source and one child selected.
-
-### Transport
-
-With the driver defaults a local connection switched from TCP to
-`run/sql.sock`. LOCAL INFILE then failed with a packet sequence error.
-The [Unix listener](../src/observer/ob_srv_network_frame.cpp#L379)
-uses the legacy [request operator](../deps/oblib/src/rpc/ob_sql_request_operator.cpp#L22)
-whose [read handle](../deps/oblib/src/rpc/ob_sql_request_operator.h#L56)
-is unsupported. The CLI disables socket discovery for direct imports.
-Both connections use the same endpoint.
-
-### Why this works
-
-- [Hint resolution](../src/sql/optimizer/ob_direct_load_optimizer_ctx.cpp#L439)
-  selects the load method and sorting option. The CLI supplies two ordered
-  binary streams via [LOCAL packets](../src/sql/engine/cmd/ob_load_data_file_reader.cpp#L397).
-  [Server fallback](../src/sql/optimizer/ob_direct_load_optimizer_ctx.cpp#L583)
-  can change the execution path. A successful SQL response alone cannot
-  establish physical sharing.
-- The [column check](../src/observer/table_load/ob_table_load_service.cpp#L768)
-  rejects EXTBLOB. OceanFS uses LONGBLOB. For out-of-row values the
-  [LOB writer](../src/storage/ddl/ob_lob_macro_block_writer.cpp#L264)
-  drains Meta and Piece rows before returning a locator. The
-  [64 MiB buffer](../src/sql/engine/cmd/ob_load_data_direct_impl.h#L202)
-  bounds a complete encoded row even though the client sends chunks.
-- [Shared full load](../src/storage/ddl/ob_direct_load_mgr_utils.cpp#L269)
-  uses [output mode and a Major descriptor](../src/storage/ddl/ob_direct_insert_sstable_ctx_new.cpp#L2352).
-  [Fork](../src/storage/ddl/ob_tablet_fork_task.cpp#L925) reuses shared
-  Majors. Later writes still face the Minor snapshot safety checks.
-
-In exploratory runs two sequential loads took 8.97 s with sorting and
-9.54 s with ordered input. Overlapping both ordered loads took 4.80 s.
-Background work differed. The CLI keeps the concurrent version, with
-one bounded queue per table and publication after both complete.
-Ordinary import stays the default. Use direct import when the template
-will be forked repeatedly and duplicate storage is expensive.
-
-## A rejected nested fork must not pin its source
-
-On OceanSeek 4.6.3.1, fork a new branch and immediately fork that branch
-again. To exercise exhaustion deterministically once the server rejects the
-request, use two disposable builds with the retry iterator empty. Require the
-exact unfinished-destination error 4179 in both runs. Count catalog rows with
-`source_id` equal to the new branch ID, then run `drop --defer` on that branch.
-
-| Build | Remaining references | Retire source |
-|---|---:|---|
-| `4d266258` | 1 | Blocked |
-| Conditional cleanup | 0 | Succeeded |
-
-Both builds reported the rejected fork to the caller. Only the test copies
-skipped the wait. This comparison exercises cleanup, not the duration of the
-normal retry window. A lost reply still requires explicit recovery.
-
-## Why synchronous drop can take minutes
-
-1. The CLI commits name retirement before sending DDL. No database row
-   lock spans the wait. The physical ID stays registered for recovery.
-2. [Database deletion](../src/rootserver/ob_ddl_service.cpp#L7401) locks the
-   member tables. The trace showed repeated `OB_EAGAIN` there. The
-   [fork task](../src/rootserver/ddl_task/ob_fork_table_task.cpp#L607)
-   still awaited tablet completion. Its [cleanup](../src/rootserver/ddl_task/ob_fork_table_task.cpp#L814)
-   releases the fork locks.
-3. In one correlated trace, [Minor rewrite](../src/storage/ddl/ob_tablet_fork_task.cpp#L1204)
-   tried to create an SSTable. The [atomic protocol](../src/storage/incremental/atomic_protocol/ob_atomic_protocol.cpp#L566)
-   requested the [parent tablet lock row](../src/storage/incremental/atomic_protocol/ob_sstable_atomic_protocol.cpp#L588)
-   and got `OB_ITER_END`. This check serializes with tablet deletion. Skipping
-   it would be unsafe. The [fork service](../src/storage/high_availability/ob_fork_table_service.cpp#L863)
-   also waits for replicas to install the snapshot before reporting success.
-4. During a blocked drop in the disposable tenant, changing the
-   [incremental upload interval](../src/storage/incremental/ob_ls_inc_sstable_uploader.cpp#L70)
-   from 10 minutes to 5 seconds was followed by shared publication, local
-   installation and lock release. The whole call took **167.45 s** including
-   about 142 s before that change. A later fresh fork followed by immediate
-   synchronous drop took **32.41 s** for drop with the shorter interval.
-   Source state and background load differed. These observations do not
-   establish a speedup factor or prove a single cause for every slow drop.
-
-The shared Major experiment also shortened the checkpoint interval to 1 min
-and the compaction scheduling interval to 5 s during preparation. No CLI
-operation changes tenant configuration. The [internal intervals](../src/share/parameter/ob_parameter_seed.ipp#L3192)
-apply across the tenant. Shortening them can increase background IO.
-
-### Keep name reuse off the DDL wait path
-
-Use [deferred retirement](README.md#volume-lifecycle) only when a scheduler
-owns cleanup. Ordinary `drop` still waits for deletion. Both paths take the
-same mount guard and check durable fork references. A deferred call returns
-only after the name is retired and the physical ID remains recoverable.
-
-During the final regression run, fork from the shared Major fixture, time
-`drop --defer`, check absence in `list`, import a replacement under the same
-name, time `recover` by old ID, then mount and verify the replacement.
-Three repetitions passed with 5 s upload and 1 min checkpoint intervals.
-
-| Trial | Retire name ms | Recover old ID s |
-|---|---:|---:|
-| 1 | 32.72 | 40.65 |
-| 2 | 30.57 | 51.09 |
-| 3 | 13.97 | 52.06 |
-
-The median of 30.57 ms covers only retirement. No space is reclaimed by
-that step. Keep the ID until recovery succeeds. Never replay a deletion by
-workspace name after an ambiguous response.
+The [previous measurements](https://github.com/NeverENG/oceanseek/blob/e14793c3a23f740b48fba18b8e352f0a0ea5e3ab/oceanfs/PERFORMANCE.md#detached-object-recovery)
+cover detached objects on physical forks, major and minor SSTable reuse,
+Full Direct Load, DDL rejection and delayed database deletion. The old
+block inventory attributed physical blocks to four independent databases.
+The current [probe](#inspecting-the-shared-store) follows a single store ID.
+For a clean fork the relevant invariant is one more binding and zero new
+data rows, independent of whether the root is in memory or on disk.
