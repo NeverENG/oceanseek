@@ -109,14 +109,10 @@ impl Object {
         let filter = self.view.write_filter();
         // The binding lock already excludes other layered writers. Plan
         // from visible attributes so a full replacement never copies a LOB.
-        let sql = if self.view.layered {
-            format!(
-                "SELECT layer_id,mode,size,mtime_ns,ctime_ns FROM {} f WHERE id=?",
-                self.view.attributes()
-            )
-        } else {
-            format!("SELECT 0,mode,size,mtime_ns,ctime_ns FROM {table} WHERE id=? FOR UPDATE")
-        };
+        let sql = format!(
+            "SELECT layer_id,mode,size,mtime_ns,ctime_ns FROM {} f WHERE id=?",
+            self.view.attributes()
+        );
         let (layer, mode, size, mtime, ctime): (u64, u16, u64, i64, i64) = tx
             .exec_first(sql, (id,))
             .await?
@@ -124,7 +120,7 @@ impl Object {
         let mut attr = Attributes::from((mode, size, mtime, ctime));
         let now = nanos(SystemTime::now())?.max(attr.ctime_ns.saturating_add(1));
         let change = edit.plan(&mut attr, now)?;
-        if self.view.layered && layer != self.view.head() {
+        if layer != self.view.head() {
             if let Change::Replace(data) = change {
                 tx.exec_drop(
                     format!(

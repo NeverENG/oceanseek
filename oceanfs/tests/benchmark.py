@@ -60,7 +60,7 @@ def report(**metrics):
     print(json.dumps(metrics), flush=True)
 
 
-def main(binary, direct, layered):
+def main(binary, direct):
     def cli(*args):
         subprocess.run([binary, *args], check=True)
 
@@ -68,7 +68,7 @@ def main(binary, direct, layered):
     name = base.name
     point = base / "mount"
     point.mkdir()
-    report(directory=str(base), workspace=name, direct=direct, layered=layered)
+    report(directory=str(base), workspace=name, direct=direct)
 
     @contextmanager
     def mounted(volume):
@@ -94,8 +94,6 @@ def main(binary, direct, layered):
     probe = Path("d0/f0")
     data = (source / probe).read_bytes()
     flags = ["--direct"] if direct else []
-    if layered:
-        flags.append("--layered")
     start = perf_counter_ns()
     cli("import", *flags, source, name)
     duration = perf_counter_ns() - start
@@ -148,6 +146,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--direct", action="store_true", help="use Full Direct Load")
-    parser.add_argument("--layered", action="store_true", help="use logical layers")
     args = parser.parse_args()
-    main(args.binary, args.direct, args.layered)
+    main(args.binary, args.direct)

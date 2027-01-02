@@ -2,7 +2,7 @@
 use nix::errno::Errno;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Failure(pub Errno);
 pub(crate) type Result<T> = std::result::Result<T, Failure>;
 

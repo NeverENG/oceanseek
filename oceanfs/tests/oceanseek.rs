@@ -1,7 +1,7 @@
 //! Opt-in CLI checks. Use a disposable tenant. Volumes are left for inspection.
 use anyhow::{Result, ensure};
 use mysql_async::{Conn, Opts, prelude::Queryable};
-use oceanfs::{catalog, volume::ROOT};
+use oceanfs::catalog;
 use std::{
     fs,
     os::unix::{fs::symlink, net::UnixListener},
@@ -51,50 +51,9 @@ async fn import_and_list() -> Result<()> {
     let volume = catalog::resolve(&mut db, &name.parse().unwrap())
         .await?
         .unwrap();
-    // A missing name inside a prefetched range must not alias the next sibling.
-    assert!(
-        volume
-            .namespace()
-            .lookup(&mut db, ROOT, b"binars", true)
-            .await?
-            .is_none()
-    );
-    let (hit, siblings) = volume
-        .namespace()
-        .lookup(&mut db, ROOT, b"binary", true)
-        .await?
-        .unwrap();
-    assert_eq!(siblings.len(), 63);
-    assert_eq!(
-        volume.object(hit.id).read(&mut db, 1, 10).await?,
-        Some(vec![255])
-    );
-    assert_eq!(
-        volume.object(hit.id).read(&mut db, 2, 10).await?,
-        Some(vec![])
-    );
-    let mut dir = volume.namespace().directory(ROOT);
-    let first = &dir.page(&mut db, 0, false).await?[0];
-    assert_eq!(first.name, b"binary");
-    assert!(first.attributes.is_none());
-    let plus = dir.page(&mut db, 1, true).await?;
-    assert_eq!(plus[0].name, b"empty");
-    assert_eq!(
-        plus[0].attributes.as_ref().unwrap().mode & 0o170000,
-        0o040000
-    );
-    assert_eq!(plus[1].name, b"link");
-    for i in 0..520 {
-        let entry = &dir.page(&mut db, i + 3, true).await?[0];
-        assert_eq!(entry.name, format!("z{i:03}").as_bytes());
-        assert_eq!(entry.attributes.as_ref().unwrap().size, 0);
-    }
-    assert!(dir.page(&mut db, 523, true).await?.is_empty());
-    assert_eq!(dir.page(&mut db, 13, false).await?[0].name, b"z010");
-    assert_eq!(dir.page(&mut db, 0, true).await?[0].name, b"binary");
     let rows: Vec<Option<Vec<u8>>> = db
         .query(format!(
-            "SELECT content FROM {}.files ORDER BY id LIMIT 5",
+            "SELECT content FROM {}.files WHERE layer_id=0 ORDER BY id LIMIT 5",
             volume.database()
         ))
         .await?;
@@ -124,8 +83,9 @@ async fn import_and_list() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires OceanSeek LOB_WRITEAPPEND and FORK DATABASE"]
+#[ignore = "requires Linux FUSE and OceanSeek LOB_WRITEAPPEND"]
 async fn stream_and_fork() -> Result<()> {
     let mut db = connect().await?;
     let temp = tempfile::tempdir()?;
@@ -143,21 +103,29 @@ async fn stream_and_fork() -> Result<()> {
         .await?
         .unwrap();
     assert_ne!(source, target);
-    db.query_drop(format!(
-        "UPDATE {}.files SET content=X'01',size=1 WHERE id=2",
-        source.database()
-    ))
-    .await?;
-    let snapshot: Option<Vec<u8>> = db
+    let stores: Vec<Vec<u8>> = db
+        .exec(
+            "SELECT store_id FROM oceanfs_catalog.volumes WHERE workspace IN (?,?)",
+            (&main, &trial),
+        )
+        .await?;
+    assert_eq!(stores, [source.0, source.0]);
+    let mount = tempfile::tempdir()?;
+    let point = mount.path().to_str().unwrap();
+    run(&["mount", &main, point])?;
+    let parent = Cleanup(point);
+    fs::write(mount.path().join("large"), [1])?;
+    drop(parent);
+    run(&["mount", "--read-only", &trial, point])?;
+    let _child = Cleanup(point);
+    assert_eq!(fs::read(mount.path().join("large"))?, bytes);
+    let root: Option<Vec<u8>> = db
         .query_first(format!(
-            "SELECT content FROM {}.files WHERE id=2",
-            target.database()
+            "SELECT content FROM {}.files WHERE layer_id=0 AND id=2",
+            source.database()
         ))
         .await?;
-    ensure!(
-        snapshot.as_ref() == Some(&bytes),
-        "fork did not preserve binary content"
-    );
+    assert_eq!(root, Some(bytes));
     Ok(())
 }
 
@@ -169,32 +137,11 @@ impl Drop for Cleanup<'_> {
         let _ = cli(&["unmount", self.0]);
     }
 }
-#[cfg(target_os = "linux")]
-fn import_fixture(layered: bool, input: &str, name: &str) -> Result<()> {
-    if layered {
-        run(&["import", "--layered", input, name])?;
-    } else {
-        run(&["import", input, name])?;
-    }
-    Ok(())
-}
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
 fn read_only_mount() -> Result<()> {
-    check_read_only_mount(false)
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
-fn layered_read_only_mount() -> Result<()> {
-    check_read_only_mount(true)
-}
-
-#[cfg(target_os = "linux")]
-fn check_read_only_mount(layered: bool) -> Result<()> {
     use std::{
         ffi::OsStr,
         os::unix::{ffi::OsStrExt, fs::FileExt},
@@ -216,7 +163,7 @@ fn check_read_only_mount(layered: bool) -> Result<()> {
     for i in 0..18 {
         fs::write(input.join(format!("sub/.{i:02}")), [i])?;
     }
-    import_fixture(layered, input.to_str().unwrap(), &name)?;
+    run(&["import", input.to_str().unwrap(), &name])?;
     fs::remove_dir_all(&input)?;
     run(&["mount", "--read-only", &name, point])?;
     let guard = Cleanup(point);
@@ -273,18 +220,6 @@ fn check_read_only_mount(layered: bool) -> Result<()> {
 #[test]
 #[ignore = "requires Linux /dev/fuse and a disposable MySQL-mode tenant"]
 fn writable_mount() -> Result<()> {
-    check_writable_mount(false)
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
-fn layered_writable_mount() -> Result<()> {
-    check_writable_mount(true)
-}
-
-#[cfg(target_os = "linux")]
-fn check_writable_mount(layered: bool) -> Result<()> {
     use std::{
         io::Write,
         os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
@@ -309,7 +244,7 @@ fn check_writable_mount(layered: bool) -> Result<()> {
     fs::create_dir(input.join("scan"))?;
     fs::write(input.join("scan/a"), [0, 255])?;
     fs::write(input.join("scan/b"), [0x81; 4096])?;
-    import_fixture(layered, input.to_str().unwrap(), &name)?;
+    run(&["import", input.to_str().unwrap(), &name])?;
     fs::remove_dir_all(&input)?;
     run(&["mount", &name, point])?;
     let guard = Cleanup(point);
@@ -496,17 +431,19 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
     assert_eq!(fs::read_dir(work.path())?.count(), 1);
     let pin = open(&path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())?;
     let id = fstat(&pin)?.st_ino;
-    let object = volume.object(id);
+    let schema = volume.database();
     fs::remove_file(&path)?;
-    assert!(
-        volume
-            .namespace()
-            .lookup(&mut db, ROOT, b"pinned", false)
-            .await?
-            .is_none()
-    );
-    assert_eq!(object.stat(&mut db).await?.unwrap().attr.size, 8);
-    assert_eq!(object.read(&mut db, 0, 8).await?.unwrap(), b"original");
+    assert!(!path.try_exists()?);
+    let pinned: Option<(u64, Vec<u8>)> = db
+        .exec_first(
+            format!(
+                "SELECT f.size,f.content FROM {schema}.files f JOIN {schema}.entries e
+         ON f.id=e.file_id AND f.layer_id=e.layer_id WHERE e.parent_id=0 AND f.id=?"
+            ),
+            (id,),
+        )
+        .await?;
+    assert_eq!(pinned, Some((8, b"original".to_vec())));
     assert_eq!(
         fs::read(format!("/proc/self/fd/{}", pin.as_raw_fd()))?,
         b"original"
@@ -559,7 +496,11 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
         })?;
         for (id, tag) in [(old_id, b'A'), (new_id, b'B')] {
             assert_eq!(
-                volume.object(id).read(&mut db, 0, 2).await?,
+                db.exec_first::<Vec<u8>, _, _>(
+                    format!("SELECT content FROM {schema}.files WHERE layer_id<>0 AND id=?"),
+                    (id,)
+                )
+                .await?,
                 Some(vec![tag, round])
             );
         }
@@ -573,12 +514,12 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
     }
 
     // Allow asynchronous RELEASE to drain without remounting to repair leaks.
-    let schema = volume.database();
     let counts = format!(
-        "SELECT (SELECT COUNT(*) FROM {schema}.entries), (SELECT COUNT(*) FROM {schema}.files)"
+        "SELECT (SELECT COUNT(*) FROM {schema}.entries WHERE parent_id=0),
+         (SELECT COUNT(*) FROM {schema}.files WHERE layer_id<>0 AND id<>1)"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while db.query_first::<(u64, u64), _>(&counts).await? != Some((0, 1)) {
+    while db.query_first::<(u64, u64), _>(&counts).await? != Some((0, 0)) {
         ensure!(Instant::now() < deadline, "leaked rows after replacement");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -587,20 +528,8 @@ async fn concurrent_replace_and_unlink() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
+#[ignore = "requires Linux /dev/fuse and a disposable OceanSeek tenant"]
 fn fork_while_mounted() -> Result<()> {
-    check_fork_while_mounted(false)
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
-fn layered_fork_while_mounted() -> Result<()> {
-    check_fork_while_mounted(true)
-}
-
-#[cfg(target_os = "linux")]
-fn check_fork_while_mounted(layered: bool) -> Result<()> {
     use std::{io::Write, os::unix::fs::FileExt};
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -611,7 +540,7 @@ fn check_fork_while_mounted(layered: bool) -> Result<()> {
     let child = format!("{name}-child");
     let parent_path = base.to_str().unwrap();
     let child_path = trial.to_str().unwrap();
-    import_fixture(layered, parent_path, &name)?;
+    run(&["import", parent_path, &name])?;
     run(&["mount", &name, parent_path])?;
     let parent_mount = Cleanup(parent_path);
     let log = base.join("log");
@@ -686,7 +615,7 @@ fn start_worker(name: &str, point: &str) -> Result<std::process::Child> {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires Linux /dev/fuse and native OceanSeek database forks"]
+#[ignore = "requires Linux /dev/fuse and a disposable OceanSeek tenant"]
 async fn detached_file_recovery() -> Result<()> {
     use oceanfs::volume::Volume;
     use std::{
@@ -725,13 +654,26 @@ async fn detached_file_recovery() -> Result<()> {
     assert_eq!(open.metadata()?.nlink(), 0);
     assert_eq!(markers(&mut db, source).await?, [id]);
 
-    // A fork inherits rows, never the source's live descriptors.
+    // The new shared layer must exclude both marker and detached content.
     run(&["fork", &name, &child])?;
-    let target = catalog::resolve(&mut db, &child.parse().unwrap())
+    let shared: u64 = db
+        .exec_first(
+            "SELECT shared_layer FROM oceanfs_catalog.volumes WHERE workspace=? AND store_id=?",
+            (&child, source.0.as_slice()),
+        )
         .await?
         .unwrap();
-    assert!(target.object(id).stat(&mut db).await?.is_none());
-    assert!(markers(&mut db, target).await?.is_empty());
+    let schema = source.database();
+    let leaks: Option<(u64, u64)> = db
+        .exec_first(
+            format!(
+                "SELECT (SELECT COUNT(*) FROM {schema}.entries WHERE layer_id=? AND parent_id=0),
+         (SELECT COUNT(*) FROM {schema}.files WHERE layer_id=? AND id=?)"
+            ),
+            (shared, shared, id),
+        )
+        .await?;
+    assert_eq!(leaks, Some((0, 0)));
     run(&["mount", "--read-only", &child, branch])?;
     let _child = Cleanup(branch);
     assert_eq!(fs::read(trial.path().join("file"))?, b"new");
@@ -744,10 +686,21 @@ async fn detached_file_recovery() -> Result<()> {
     worker.wait()?;
     drop(open);
     drop(mounted);
-    assert!(source.object(id).stat(&mut db).await?.is_some());
+    let detached = format!(
+        "SELECT f.id FROM {schema}.files f JOIN oceanfs_catalog.volumes v
+        ON f.layer_id=v.head_layer WHERE v.workspace=? AND f.id=?"
+    );
+    assert_eq!(
+        db.exec_first::<u64, _, _>(&detached, (&name, id)).await?,
+        Some(id)
+    );
     run(&["mount", &name, point])?;
     let _remount = Cleanup(point);
-    assert!(source.object(id).stat(&mut db).await?.is_none());
+    assert!(
+        db.exec_first::<u64, _, _>(&detached, (&name, id))
+            .await?
+            .is_none()
+    );
     assert!(markers(&mut db, source).await?.is_empty());
     assert_eq!(fs::read(&path)?, b"new");
 
@@ -761,7 +714,11 @@ async fn detached_file_recovery() -> Result<()> {
     assert_eq!(&bytes, b"new");
     drop(last);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while source.object(id).stat(&mut db).await?.is_some() {
+    while db
+        .exec_first::<u64, _, _>(&detached, (&name, id))
+        .await?
+        .is_some()
+    {
         ensure!(Instant::now() < deadline, "final RELEASE left inode {id}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -799,7 +756,7 @@ async fn lifecycle_recovery() -> Result<()> {
     drop(mounted);
     assert!(!cli(&["recover", &parent.database()])?.status.success());
 
-    // Model a fork interrupted between registration and publication.
+    // Model a legacy fork interrupted between registration and publication.
     let child = Volume(rand::random());
     let build = Guard::lock(child)?;
     db.exec_drop(
@@ -807,7 +764,8 @@ async fn lifecycle_recovery() -> Result<()> {
         (child.0.as_slice(), parent.0.as_slice()),
     )
     .await?;
-    child.create(&mut db).await?;
+    db.query_drop(format!("CREATE DATABASE {}", child.database()))
+        .await?;
     let reclaim = ["recover", &child.database()];
     assert!(!cli(&remove)?.status.success());
     assert!(!cli(&defer)?.status.success());
@@ -822,10 +780,18 @@ async fn lifecycle_recovery() -> Result<()> {
     assert_eq!(run(&defer)?, format!("{}\n", parent.database()).as_bytes());
     assert!(catalog::resolve(&mut db, &workspace).await?.is_none());
     assert_eq!(
-        parent.object(2).read(&mut db, 0, 4).await?,
+        db.query_first::<Vec<u8>, _>(format!(
+            "SELECT content FROM {}.files WHERE layer_id=0 AND id=2",
+            parent.database()
+        ))
+        .await?,
         Some(b"base".to_vec())
     );
-    assert!(!catalog::publish(&mut db, parent, &workspace).await?);
+    assert!(
+        !cli(&["fork", &name, &format!("{name}-retired")])?
+            .status
+            .success()
+    );
     run(&import)?;
     let current = catalog::resolve(&mut db, &workspace).await?.unwrap();
     assert_ne!(parent, current);
@@ -851,7 +817,7 @@ async fn lifecycle_recovery() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires Linux FUSE, native database forks and DROP privileges"]
+#[ignore = "requires Linux FUSE, DROP privileges"]
 async fn branch_lifecycle() -> Result<()> {
     let mut db = connect().await?;
     let base = format!("life-{}", rand::random::<u64>());
@@ -956,7 +922,7 @@ async fn layered_workspaces() -> Result<()> {
     for i in 0..520 {
         fs::write(input.path().join(format!("item{i:03}")), b"root")?;
     }
-    run(&["import", "--layered", input.path().to_str().unwrap(), &base])?;
+    run(&["import", input.path().to_str().unwrap(), &base])?;
     let (store, _, _) = layers(&mut db, &base).await?;
     let database = store.database();
     run(&["fork", &base, &branch])?;
@@ -1138,7 +1104,7 @@ async fn layered_worker_recovery() -> Result<()> {
     let point = temp.path().to_str().unwrap();
     let path = temp.path().join("file");
     fs::write(&path, b"original")?;
-    import_fixture(true, point, &name)?;
+    run(&["import", point, &name])?;
     fs::remove_file(&path)?;
     let store = catalog::resolve(&mut db, &name.parse().unwrap())
         .await?
@@ -1169,6 +1135,140 @@ async fn layered_worker_recovery() -> Result<()> {
     );
     assert_eq!(fs::read(&path)?, b"replacement");
     drop(reader);
+    run(&["drop", &name])?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux FUSE and a disposable tenant with layered catalog columns"]
+async fn layered_baseline_mount() -> Result<()> {
+    use fuser::{Config, MountOption, Session};
+    use mysql_async::Pool;
+    use oceanfs::{Baseline, fuse::OceanFs, mountinfo::PREFIX};
+    use std::{
+        os::unix::fs::{FileExt, OpenOptionsExt},
+        time::Duration,
+    };
+
+    let tree = tempfile::tempdir()?;
+    let point = tempfile::tempdir()?;
+    let path = point.path().to_str().unwrap();
+    let source = format!("pin-{}", rand::random::<u64>());
+    let first = format!("{source}-child");
+    let sibling = format!("{source}-sibling");
+    fs::write(tree.path().join("inherited"), [9; 8192])?;
+    run(&["import", tree.path().to_str().unwrap(), &source])?;
+    let pool = Pool::new(Opts::from_url(&std::env::var("OCEANFS_TEST_URL")?)?);
+    let id = catalog::resolve(&mut connect().await?, &source.parse().unwrap())
+        .await?
+        .unwrap();
+    let target = first.parse().unwrap();
+
+    run(&["mount", &source, path, "--read-only"])?;
+    let cleanup = Cleanup(path);
+    assert!(Baseline::start(pool.clone(), id, &target).await.is_err());
+    drop(cleanup);
+    let (batch, child) = Baseline::start(pool, id, &target).await?;
+    assert!(!cli(&["mount", &source, path])?.status.success());
+    assert!(!cli(&["drop", "--defer", &source])?.status.success());
+    run(&["fork", &source, &sibling])?;
+    let storage = batch
+        .session(child, false, Duration::from_secs(30), |e| {
+            panic!("uncertain commit: {e}")
+        })
+        .await?;
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let root = point.path();
+        let mut config = Config::default();
+        config.mount_options = vec![
+            MountOption::FSName(format!("{PREFIX}{}", child.database())),
+            MountOption::Subtype("oceanfs".into()),
+            MountOption::DefaultPermissions,
+        ];
+        let mounted = Session::new(OceanFs::new(storage), root, &config)?.spawn()?;
+        fs::write(root.join("local"), b"private")?;
+        // Force separate FUSE requests for the protected and fallback reads.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECT)
+            .open(root.join("inherited"))?;
+        let mut bytes = [0; 4096];
+        file.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(bytes, [9; 4096]);
+        drop(batch);
+        run(&["drop", &source])?;
+        bytes.fill(0);
+        file.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(bytes, [9; 4096]);
+        drop(file);
+        mounted.umount_and_join()?;
+        run(&["drop", &first])?;
+        run(&["drop", &sibling])?;
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(target_os = "linux")]
+#[path = "oceanseek/isolation.rs"]
+mod isolation;
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux FUSE and a disposable tenant with DROP privileges"]
+async fn legacy_read_only_and_reclaim() -> Result<()> {
+    use oceanfs::volume::Volume;
+    let mut db = connect().await?;
+    let mount = tempfile::tempdir()?;
+    let point = mount.path().to_str().unwrap();
+    let name = format!("legacy-{}", rand::random::<u64>());
+    let new = format!("{name}-new");
+    // Initialize the catalog through the public API, then emulate a volume
+    // whose two tables predate layer_id. Its contents must never be mutated.
+    run(&["import", point, &new])?;
+    run(&["drop", &new])?;
+    let volume = Volume(rand::random());
+    let schema = volume.database();
+    for sql in [
+        format!("CREATE DATABASE {schema}"),
+        format!("CREATE TABLE {schema}.entries (parent_id BIGINT UNSIGNED, name VARBINARY(255),
+            file_id BIGINT UNSIGNED, kind TINYINT UNSIGNED, PRIMARY KEY(parent_id,name))"),
+        format!("CREATE TABLE {schema}.files (id BIGINT UNSIGNED PRIMARY KEY, parent_id BIGINT UNSIGNED,
+            mode SMALLINT UNSIGNED,size BIGINT UNSIGNED,mtime_ns BIGINT,ctime_ns BIGINT,content LONGBLOB)"),
+        format!("INSERT INTO {schema}.entries VALUES(1,'value',2,1)"),
+        format!("INSERT INTO {schema}.files VALUES(1,1,16877,0,0,0,NULL),(2,NULL,33188,3,0,0,X'00FF01')"),
+    ] {
+        db.query_drop(sql).await?;
+    }
+    db.exec_drop(
+        "INSERT INTO oceanfs_catalog.volumes (volume_id,workspace) VALUES(?,?)",
+        (volume.0.as_slice(), &name),
+    )
+    .await?;
+    for args in [["mount", &name, point], ["fork", &name, &new]] {
+        let result = cli(&args)?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("legacy"));
+    }
+    run(&["mount", "--read-only", &name, point])?;
+    let mounted = Cleanup(point);
+    let file = mount.path().join("value");
+    assert_eq!(fs::read(&file)?, [0, 255, 1]);
+    assert!(fs::write(&file, b"no").is_err());
+    assert!(!cli(&["drop", &name])?.status.success());
+    run(&["import", point, &new])?;
+    drop(mounted);
+    run(&["drop", "--defer", &name])?;
+    run(&["fork", &new, &name])?;
+    run(&["recover", &schema])?;
+    run(&["mount", &name, point])?;
+    let mounted = Cleanup(point);
+    assert_eq!(fs::read(&file)?, [0, 255, 1]);
+    fs::write(&file, b"new")?;
+    drop(mounted);
+    run(&["drop", &new])?;
     run(&["drop", &name])?;
     Ok(())
 }

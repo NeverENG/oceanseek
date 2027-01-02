@@ -3,11 +3,11 @@
 //! transfers its bytes to the Linux page cache.
 use crate::fs;
 use crate::namespace::{DIRECTORY, Entry, REGULAR, Siblings};
-use crate::object::{Attributes, Metadata, SMALL_FILE};
+use crate::object::{Attributes, Contents, Metadata, SMALL_BATCH, SMALL_FILE};
+use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-const GROUP: usize = 16;
 const DIRECTORIES: usize = 512;
 
 #[derive(Default)]
@@ -19,7 +19,7 @@ struct Window {
     dots: HashMap<u64, [Metadata; 2]>,
     gaps: HashMap<u64, std::ops::Range<Vec<u8>>>,
     groups: VecDeque<Vec<u64>>,
-    ready: HashMap<u64, Vec<u8>>,
+    ready: HashMap<u64, Bytes>,
 }
 
 impl Window {
@@ -40,7 +40,7 @@ impl Window {
                 .then_some(id)
         });
         loop {
-            let group: Vec<_> = ids.by_ref().take(GROUP).collect();
+            let group: Vec<_> = ids.by_ref().take(SMALL_BATCH).collect();
             if group.len() < 2 {
                 break;
             }
@@ -143,8 +143,8 @@ impl Scan {
         &self,
         epoch: u64,
         id: u64,
-        fetch: impl FnOnce(Vec<u64>) -> fs::Result<Vec<(u64, Vec<u8>)>>,
-    ) -> Option<fs::Result<Vec<u8>>> {
+        fetch: impl FnOnce(Vec<u64>) -> fs::Result<Contents>,
+    ) -> Option<fs::Result<Bytes>> {
         let group = {
             let mut window = self.0.lock().unwrap();
             if window.epoch != epoch {
@@ -248,10 +248,16 @@ mod tests {
         scan.observe(0, 1, None, 0, &rows);
         let data = scan.read(0, 5, |ids| {
             assert_eq!(ids, [2, 5]);
-            Ok(vec![(2, vec![255]), (5, vec![0; 4096])])
+            Ok(vec![(2, vec![255].into()), (5, vec![0; 4096].into())])
         });
         assert_eq!(data.unwrap().unwrap().len(), 4096);
-        assert_eq!(scan.read(0, 2, |_| unreachable!()).unwrap().unwrap(), [255]);
+        assert_eq!(
+            scan.read(0, 2, |_| unreachable!())
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            [255]
+        );
         assert!(scan.read(0, 2, |_| unreachable!()).is_none());
     }
 
@@ -267,9 +273,9 @@ mod tests {
         scan.siblings(1, &siblings);
         let bytes = scan.read(1, 4, |ids| {
             assert_eq!(ids, [7, 4]);
-            Ok(vec![(4, vec![255]), (7, vec![1; 4096])])
+            Ok(vec![(4, vec![255].into()), (7, vec![1; 4096].into())])
         });
-        assert_eq!(bytes.unwrap().unwrap(), [255]);
+        assert_eq!(bytes.unwrap().unwrap().as_ref(), [255]);
         assert!(scan.read(2, 7, |_| unreachable!()).is_none());
     }
 
@@ -280,7 +286,7 @@ mod tests {
         scan.observe(0, 1, None, 0, &rows);
         let data = scan.read(0, 1, |_| {
             scan.observe(1, 1, None, 0, &[]);
-            Ok(vec![(1, vec![1]), (2, vec![2])])
+            Ok(vec![(1, vec![1].into()), (2, vec![2].into())])
         });
         assert!(data.is_none());
         scan.observe(0, 1, None, 0, &rows);
@@ -305,7 +311,16 @@ mod tests {
     fn missing_row_falls_back_but_keeps_its_siblings() {
         let scan = Scan::default();
         scan.observe(0, 1, None, 0, &[file(1, 1), file(2, 1)]);
-        assert!(scan.read(0, 1, |_| Ok(vec![(2, vec![42])])).is_none());
-        assert_eq!(scan.read(0, 2, |_| unreachable!()).unwrap().unwrap(), [42]);
+        assert!(
+            scan.read(0, 1, |_| Ok(vec![(2, vec![42].into())]))
+                .is_none()
+        );
+        assert_eq!(
+            scan.read(0, 2, |_| unreachable!())
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            [42]
+        );
     }
 }

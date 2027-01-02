@@ -1,5 +1,5 @@
 use crate::volume::Volume;
-use mysql_async::{Conn, Result, TxOpts, prelude::Queryable};
+use mysql_async::{Result, prelude::Queryable};
 use std::str::FromStr;
 
 /// Logical name, bound as a value in SQL. Physical names come only from Volume.
@@ -41,48 +41,14 @@ pub(crate) async fn initialize(db: &mut impl Queryable) -> Result<()> {
     .await
 }
 
-/// A fork holds a durable reference across DDL. Serialize only the pin
-/// against retirement, never the snapshot operation or data-plane writes.
-pub(crate) async fn register(
-    db: &mut Conn,
-    volume: Volume,
-    source: Option<Volume>,
-) -> anyhow::Result<()> {
-    let insert = "INSERT INTO oceanfs_catalog.volumes (volume_id,source_id) VALUES (?,?)";
-    let id = volume.0.as_slice();
-    if let Some(parent) = source {
-        let mut tx = db.start_transaction(TxOpts::default()).await?;
-        let row: Option<u8> = tx
-            .exec_first(
-                "SELECT 1 FROM oceanfs_catalog.volumes
-             WHERE volume_id=? AND workspace IS NOT NULL FOR UPDATE",
-                (parent.0.as_slice(),),
-            )
-            .await?;
-        anyhow::ensure!(row.is_some(), "source workspace retired");
-        tx.exec_drop(insert, (id, parent.0.as_slice())).await?;
-        tx.commit().await?;
-    } else {
-        db.exec_drop(insert, (id, None::<Vec<u8>>)).await?;
-    }
-    Ok(())
-}
-
-/// The caller still owns the target and every DDL attempt was rejected
-/// before creation. Never delete a published or retired registration.
-pub(crate) async fn cancel_rejected_fork(
-    db: &mut Conn,
-    target: Volume,
-    source: Volume,
-) -> anyhow::Result<()> {
+// Only imports allocate a database. source_id remains nullable for
+// recovery of unfinished forks created by earlier releases.
+pub(crate) async fn register(db: &mut impl Queryable, store: Volume) -> Result<()> {
     db.exec_drop(
-        "DELETE FROM oceanfs_catalog.volumes WHERE volume_id=? AND source_id=?
-         AND workspace IS NULL AND retired_at IS NULL",
-        (target.0.as_slice(), source.0.as_slice()),
+        "INSERT INTO oceanfs_catalog.volumes (volume_id) VALUES (?)",
+        (store.0.as_slice(),),
     )
-    .await?;
-    anyhow::ensure!(db.affected_rows() == 1, "fork registration changed");
-    Ok(())
+    .await
 }
 
 pub async fn resolve(db: &mut impl Queryable, name: &Workspace) -> Result<Option<Volume>> {
@@ -93,21 +59,6 @@ pub async fn resolve(db: &mut impl Queryable, name: &Workspace) -> Result<Option
         )
         .await?;
     Ok(id.map(Volume))
-}
-
-/// Publish only after the root and both tables have been verified.
-/// A duplicate name is a SQL error. A stale volume returns false.
-pub async fn publish(db: &mut impl Queryable, volume: Volume, name: &Workspace) -> Result<bool> {
-    let result = db
-        .exec_iter(
-            "UPDATE oceanfs_catalog.volumes SET workspace = ?, source_id=NULL
-         WHERE volume_id = ? AND workspace IS NULL AND retired_at IS NULL",
-            (name.as_str(), volume.0.as_slice()),
-        )
-        .await?;
-    let changed = result.affected_rows();
-    result.drop_result().await?;
-    Ok(changed == 1)
 }
 
 /// A new tenant has no catalog until the first import. Listing is read-only.

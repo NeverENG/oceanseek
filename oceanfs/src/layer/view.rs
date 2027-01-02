@@ -6,21 +6,23 @@ use mysql_async::{Result, Transaction, prelude::Queryable};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct View {
     pub store: Volume,
-    pub layered: bool,
+    pub legacy: bool,
     pub(super) shared: Option<u64>,
     pub(super) head: Option<u64>,
 }
 
 impl View {
-    pub fn native(store: Volume) -> Self {
+    #[cfg(any(test, target_os = "linux"))]
+    pub fn legacy(store: Volume) -> Self {
         Self {
             store,
-            layered: false,
+            legacy: true,
             shared: None,
             head: None,
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn private(self) -> Option<u64> {
         self.head
     }
@@ -38,7 +40,7 @@ impl View {
     // suppress lower rows even if the winner is a whiteout (file_id=0).
     fn visible(self, table: &str, projection: &str, key: &str, extra: &str) -> String {
         let db = self.store.database();
-        if !self.layered {
+        if self.legacy {
             return format!("{db}.{table}");
         }
         let mut newer = Vec::new();
@@ -87,21 +89,13 @@ impl View {
 
 #[cfg(target_os = "linux")]
 impl View {
-    /// SQL fragments for the write target. Native tables have no layer column.
     pub fn write_filter(self) -> String {
-        if self.layered {
-            format!("layer_id={} AND ", self.head())
-        } else {
-            String::new()
-        }
+        format!("layer_id={} AND ", self.head())
     }
 
     /// Bring at most one inherited object into the locked head. SQL copies
     /// the value inside OceanSeek, never through the mount worker.
     pub async fn copy_up(self, tx: &mut Transaction<'_>, id: u64) -> Result<()> {
-        if !self.layered {
-            return Ok(());
-        }
         let db = self.store.database();
         let head = self.head();
         let base = Self { head: None, ..self };
@@ -150,7 +144,7 @@ mod tests {
     fn priority_comes_from_the_binding_and_metadata_excludes_bodies() {
         let view = View {
             store: Volume([1; 16]),
-            layered: true,
+            legacy: false,
             shared: Some(31),
             head: Some(8),
         };

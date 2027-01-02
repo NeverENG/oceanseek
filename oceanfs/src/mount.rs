@@ -1,26 +1,22 @@
 //! One worker per mount. The Linux mount namespace is the session
 //! registry. The worker's stdout pipe is used only for the startup handshake.
 use anyhow::{Context, Result, bail, ensure};
-use fuser::{Config, MountOption, Session};
 use mysql_async::{OptsBuilder, Pool, PoolConstraints};
 use nix::{errno::Errno, mount::umount, unistd::setsid};
 use oceanfs::{
     VolumeSession,
     catalog::Workspace,
-    fuse::OceanFs,
+    fuse::{MountPoint, WORKERS},
     lifecycle::Guard,
-    mountinfo::{PREFIX, mounts},
+    mountinfo::mounts,
 };
 use std::{
-    fs,
     io::{BufRead, BufReader, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
-
-const WORKERS: usize = 4;
 
 pub fn start(name: &Workspace, path: &Path, read_only: bool) -> Result<()> {
     let path = path.canonicalize().context("resolve mountpoint")?;
@@ -84,53 +80,26 @@ async fn run(name: Workspace, path: PathBuf, read_only: bool) -> Result<()> {
     .await
     .context("workspace lookup timed out")??;
     let volume = guard.volume();
-    let source = format!("{PREFIX}{}", volume.database());
-    let dir = fs::File::open(&path)?;
-    dir.try_lock().context("mountpoint is busy")?;
-    for (mounted, id) in mounts()? {
-        ensure!(mounted != path, "mountpoint is already in use");
-        ensure!(id != Some(volume), "workspace is already mounted");
-    }
-    ensure!(
-        fs::read_dir(&path)?.next().is_none(),
-        "mountpoint must be empty"
-    );
-    let mut config = Config::default();
-    config.n_threads = Some(WORKERS);
-    config.mount_options = vec![
-        MountOption::FSName(source),
-        MountOption::Subtype("oceanfs".into()),
-        if read_only {
-            MountOption::RO
-        } else {
-            MountOption::RW
-        },
-        MountOption::NoAtime,
-        MountOption::DefaultPermissions,
-        MountOption::NoDev,
-        MountOption::NoSuid,
-    ];
-    let (worker, storage) = tokio::time::timeout(io_timeout, async {
-        let worker = guard.claim_worker().await?;
+    let point = MountPoint::lock(&path, volume)?;
+    let storage = tokio::time::timeout(io_timeout, async {
         // One process owns precisely one FUSE connection. Close all its fds
         // on uncertain commit, leaving a disconnected mount for explicit recovery.
-        let storage = VolumeSession::new(volume, pool, read_only, io_timeout, |error| {
+        VolumeSession::open(&guard, pool, read_only, io_timeout, |error| {
             eprintln!("oceanfs: COMMIT failed, unmount and verify the volume: {error}");
             std::process::exit(1)
         })
-        .await?;
-        Ok::<_, anyhow::Error>((worker, storage))
+        .await
     })
     .await
     .context("volume initialization timed out")??;
-    let session = Session::new(OceanFs::new(storage), &path, &config)?.spawn()?;
+    let session = point.spawn(storage)?;
     // Keep Tokio's I/O driver running while the kernel calls back for getattr.
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let _worker = worker;
         ensure!(path.metadata()?.is_dir(), "mounted root is not a directory");
-        drop((dir, guard));
+        drop(guard);
         writeln!(std::io::stdout(), "READY")?;
         session.join()?;
+        drop(point);
         Ok(())
     })
     .await?

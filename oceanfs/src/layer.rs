@@ -6,10 +6,14 @@ use mysql_async::{Conn, Result, Transaction, TxOpts, prelude::Queryable};
 
 mod view;
 pub(crate) use view::View;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod mount;
 
+#[cfg(target_os = "linux")]
 type Binding = (Option<[u8; 16]>, Option<u64>, Option<u64>);
 
-async fn lock_binding(tx: &mut Transaction<'_>, id: Volume) -> Result<Option<View>> {
+#[cfg(target_os = "linux")]
+pub(crate) async fn lock_binding(tx: &mut Transaction<'_>, id: Volume) -> Result<Option<View>> {
     let row: Option<Binding> = tx
         .exec_first(
             "SELECT store_id,shared_layer,head_layer FROM oceanfs_catalog.volumes
@@ -20,7 +24,7 @@ async fn lock_binding(tx: &mut Transaction<'_>, id: Volume) -> Result<Option<Vie
     Ok(row.and_then(|(store, shared, head)| {
         store.map(|s| View {
             store: Volume(s),
-            layered: true,
+            legacy: false,
             shared,
             head,
         })
@@ -29,6 +33,7 @@ async fn lock_binding(tx: &mut Transaction<'_>, id: Volume) -> Result<Option<Vie
 
 // Inspect the actual catalog shape on the control path. Never interpret a
 // failed query or a partially migrated catalog as permission to DROP a store.
+#[cfg(target_os = "linux")]
 pub(crate) async fn lookup(db: &mut Conn, id: Volume) -> anyhow::Result<Option<View>> {
     let row: mysql_async::Row = db
         .exec_first(
@@ -37,6 +42,10 @@ pub(crate) async fn lookup(db: &mut Conn, id: Volume) -> anyhow::Result<Option<V
         )
         .await?
         .context("unregistered workspace")?;
+    decode(&row)
+}
+
+fn decode(row: &mysql_async::Row) -> anyhow::Result<Option<View>> {
     let store = row.get_opt::<Option<[u8; 16]>, _>("store_id");
     let shared = row.get_opt::<Option<u64>, _>("shared_layer");
     let head = row.get_opt::<Option<u64>, _>("head_layer");
@@ -50,7 +59,7 @@ pub(crate) async fn lookup(db: &mut Conn, id: Volume) -> anyhow::Result<Option<V
             );
             Ok(store.map(|s| View {
                 store: Volume(s),
-                layered: true,
+                legacy: false,
                 shared,
                 head,
             }))
@@ -62,13 +71,22 @@ pub(crate) async fn lookup(db: &mut Conn, id: Volume) -> anyhow::Result<Option<V
 /// The caller owns the Linux worker binding. A concurrent fork must not
 /// freeze the same layer while mount recovery is deleting detached objects.
 #[cfg(target_os = "linux")]
-pub(crate) async fn prepare_mount(db: &mut Conn, id: Volume) -> anyhow::Result<Option<View>> {
-    let Some(view) = lookup(db, id).await? else {
-        id.namespace().reap_detached(db).await?;
-        return Ok(None);
+pub(crate) async fn prepare_mount(db: &mut Conn, id: Volume) -> anyhow::Result<View> {
+    // A stable ID can outlive retirement. Wait out a former writer's final
+    // transaction and check publication in the original mount lookup.
+    let row = db
+        .exec_first(
+            "SELECT * FROM oceanfs_catalog.volumes
+         WHERE volume_id=? AND workspace IS NOT NULL FOR UPDATE",
+            (id.0.as_slice(),),
+        )
+        .await?
+        .context("workspace retired")?;
+    let Some(view) = decode(&row)? else {
+        return Ok(View::legacy(id));
     };
     if view.head.is_none() {
-        return Ok(Some(view));
+        return Ok(view);
     }
     let mut tx = db.start_transaction(TxOpts::default()).await?;
     let current = lock_binding(&mut tx, id)
@@ -76,13 +94,13 @@ pub(crate) async fn prepare_mount(db: &mut Conn, id: Volume) -> anyhow::Result<O
         .context("workspace retired")?;
     current.namespace().reap_detached(&mut tx).await?;
     tx.commit().await?;
-    Ok(Some(current))
+    Ok(current)
 }
 
 pub(crate) async fn initialize(db: &mut Conn) -> anyhow::Result<()> {
     db.query_drop("SELECT store_id,shared_layer,head_layer FROM oceanfs_catalog.volumes LIMIT 0")
         .await
-        .context("layered import requires the layered catalog columns (see README)")?;
+        .context("upgrade the OceanFS catalog before importing (see README)")?;
     db.query_drop(
         "CREATE TABLE IF NOT EXISTS oceanfs_catalog.stores (
         store_id BINARY(16) PRIMARY KEY, next_id BIGINT UNSIGNED NOT NULL)",
@@ -137,60 +155,6 @@ async fn reserve(tx: &mut Transaction<'_>, store: Volume, count: u64) -> anyhow:
     )
     .await?;
     Ok(id)
-}
-
-/// A mounted workspace can keep unused IDs across forks. The whole lease
-/// belongs to this worker, even when the current head becomes shared.
-/// Only publish the new range and view locally after their transaction commits.
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-pub(crate) struct Writer {
-    pub view: View,
-    unused: std::ops::Range<u64>,
-}
-
-#[cfg(target_os = "linux")]
-impl Writer {
-    pub fn new(view: View) -> Self {
-        Self { view, unused: 0..0 }
-    }
-
-    pub async fn allocate(&mut self, tx: &mut Transaction<'_>) -> crate::fs::Result<u64> {
-        const LEASE: u64 = 256;
-        if let Some(id) = self.unused.next() {
-            return Ok(id);
-        }
-        let start = reserve(tx, self.view.store, LEASE)
-            .await
-            .map_err(|_| crate::fs::Failure(nix::errno::Errno::EIO))?;
-        self.unused = start + 1..start + LEASE;
-        Ok(start)
-    }
-
-    // The binding lock is also held during fork. Refresh even when the
-    // worker still has unused IDs, as the previous head may now be frozen.
-    pub async fn lock(&mut self, tx: &mut Transaction<'_>, id: Volume) -> crate::fs::Result<()> {
-        use crate::fs::Failure;
-        use nix::errno::Errno;
-        self.view = lock_binding(tx, id)
-            .await?
-            .filter(|v| v.store == self.view.store)
-            .ok_or(Failure(Errno::ESTALE))?;
-        if self.view.head.is_none() {
-            let head = self.allocate(tx).await?;
-            tx.exec_drop(
-                "UPDATE oceanfs_catalog.volumes SET head_layer=?
-                 WHERE volume_id=? AND workspace IS NOT NULL AND head_layer IS NULL",
-                (head, id.0.as_slice()),
-            )
-            .await?;
-            if tx.affected_rows() != 1 {
-                return Err(Failure(Errno::ESTALE));
-            }
-            self.view.head = Some(head);
-        }
-        Ok(())
-    }
 }
 
 // Copy H to a new child, or fill the gaps in H from S. Copy files before
@@ -276,16 +240,48 @@ async fn snapshot(
     Ok(Some(head))
 }
 
+// Resolve and lock the current binding together. SELECT * also lets us
+// distinguish a pre-layer catalog from a partially migrated one.
+pub(crate) async fn fork_named(
+    db: &mut Conn,
+    source: &Workspace,
+    target: &Workspace,
+) -> anyhow::Result<Volume> {
+    let mut tx = db.start_transaction(TxOpts::default()).await?;
+    let row: mysql_async::Row = tx
+        .exec_first(
+            "SELECT * FROM oceanfs_catalog.volumes WHERE workspace=? FOR UPDATE",
+            (source.as_str(),),
+        )
+        .await?
+        .with_context(|| format!("unknown workspace: {}", source.as_str()))?;
+    let parent = Volume(row.get_opt("volume_id").context("missing volume ID")??);
+    let view = decode(&row)?.context(
+        "legacy volume is read-only; mount with --read-only and reimport before forking",
+    )?;
+    fork_locked(tx, parent, view, target).await
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn fork(
     db: &mut Conn,
     parent: Volume,
     target: &Workspace,
 ) -> anyhow::Result<Volume> {
-    let id = Volume(rand::random());
     let mut tx = db.start_transaction(TxOpts::default()).await?;
     let view = lock_binding(&mut tx, parent)
         .await?
         .context("source workspace retired")?;
+    fork_locked(tx, parent, view, target).await
+}
+
+pub(crate) async fn fork_locked(
+    mut tx: Transaction<'_>,
+    parent: Volume,
+    view: View,
+    target: &Workspace,
+) -> anyhow::Result<Volume> {
+    let id = Volume(rand::random());
     let store = view.store.0.as_slice();
     let shared = snapshot(&mut tx, parent, view).await?;
     tx.exec_drop(

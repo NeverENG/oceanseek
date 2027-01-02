@@ -2,7 +2,7 @@
 //! Renaming it never changes that ID. Only explicit reads fetch content.
 #[cfg(target_os = "linux")]
 mod edit;
-use crate::{layer::View, volume::Volume};
+use crate::layer::View;
 #[cfg(target_os = "linux")]
 pub(crate) use edit::{Edit, Mtime};
 use mysql_async::{Result, prelude::Queryable};
@@ -23,6 +23,10 @@ pub struct Metadata {
 
 #[cfg(target_os = "linux")]
 pub(crate) const SMALL_FILE: u32 = 4096;
+#[cfg(target_os = "linux")]
+pub(crate) const SMALL_BATCH: usize = 16;
+#[cfg(target_os = "linux")]
+pub(crate) type Contents = Vec<(u64, bytes::Bytes)>;
 
 type AttributeRow = (u16, u64, i64, i64);
 
@@ -54,30 +58,7 @@ pub struct Object {
     id: u64,
 }
 
-impl Volume {
-    pub fn object(self, id: u64) -> Object {
-        View::native(self).object(id)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn writer_state(self, db: &mut impl Queryable) -> anyhow::Result<(u64, bool)> {
-        use anyhow::Context;
-        let (last, version): (u64, String) = db
-            .query_first(format!(
-                "SELECT MAX(id), VERSION() FROM {}.files",
-                self.database()
-            ))
-            .await?
-            .context("volume has no root")?;
-        // MariaDB is used for local FUSE tests. Never retry an ambiguous
-        // OceanSeek append through a different write path.
-        Ok((
-            last.checked_add(1).context("inode space exhausted")?,
-            !version.contains("MariaDB"),
-        ))
-    }
-}
-
+#[cfg(target_os = "linux")]
 impl View {
     pub fn object(self, id: u64) -> Object {
         Object { view: self, id }
@@ -89,14 +70,15 @@ impl View {
         self,
         db: &mut impl Queryable,
         ids: Vec<u64>,
-    ) -> Result<Vec<(u64, Vec<u8>)>> {
+    ) -> Result<Contents> {
         let keys = vec!["?"; ids.len()].join(",");
         let sql = format!(
             "SELECT id,content FROM {} f WHERE id IN ({keys})
              AND size <= {SMALL_FILE} AND content IS NOT NULL",
             self.files()
         );
-        db.exec(sql, ids).await
+        db.exec_map(sql, ids, |(id, bytes): (u64, Vec<u8>)| (id, bytes.into()))
+            .await
     }
 }
 
@@ -112,6 +94,22 @@ impl Object {
             id,
             attr: attr.into(),
         }))
+    }
+
+    // The immutable reader can prove it received the entire object even
+    // when the caller requested exactly its length. Use the same snapshot
+    // as the LOB slice, without a separate stat or an extra byte of data.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn read_prefix(
+        self,
+        db: &mut impl Queryable,
+        size: u32,
+    ) -> Result<Option<(u64, Vec<u8>)>> {
+        let sql = format!(
+            "SELECT size,SUBSTR(content,1,?) FROM {} f WHERE id=? AND content IS NOT NULL",
+            self.view.files()
+        );
+        db.exec_first(sql, (size, self.id)).await
     }
 
     pub async fn read(

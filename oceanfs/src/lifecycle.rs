@@ -1,4 +1,4 @@
-//! Short Linux control-plane locks. Bindings disappear even on SIGKILL.
+//! Linux control-plane locks. Bindings disappear even on SIGKILL.
 //! Kernel mount records and a worker binding cover disconnected and lazy mounts.
 use crate::{
     catalog::{self, Workspace},
@@ -6,14 +6,55 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use mysql_async::{Conn, TxOpts, prelude::Queryable};
+use nix::errno::Errno;
 use std::os::{
     linux::net::SocketAddrExt,
     unix::net::{SocketAddr, UnixListener},
 };
+use std::{fs::File, io::Write, path::Path, sync::OnceLock};
 
 pub struct Guard {
     volume: Volume,
     _socket: UnixListener,
+}
+
+/// One connection, armed after INIT and before any FUSE worker can run.
+/// A disconnected mount stays visible until its owner explicitly unmounts it.
+#[derive(Default)]
+pub(crate) struct MountConnection {
+    abort: OnceLock<File>,
+    failed: OnceLock<Errno>,
+    abort_error: OnceLock<std::io::Error>,
+}
+
+impl MountConnection {
+    pub fn arm(&self, path: &Path, volume: Volume) -> Result<()> {
+        let file = crate::mountinfo::abort_handle(path, volume)?;
+        ensure!(self.abort.set(file).is_ok(), "connection already armed");
+        Ok(())
+    }
+
+    pub fn failure(&self) -> Option<Errno> {
+        self.failed.get().copied()
+    }
+
+    pub fn abort_error(&self) -> Option<&std::io::Error> {
+        self.abort_error.get()
+    }
+
+    pub fn disconnect(&self, cause: Errno) {
+        if self.failed.set(cause).is_ok() {
+            // Pin the original fusectl inode. Never reopen by path or device
+            // number on error, and never join the thread making this call.
+            let abort = self
+                .abort
+                .get()
+                .ok_or_else(|| std::io::Error::other("unarmed connection"));
+            if let Err(error) = abort.and_then(|mut file| file.write_all(b"1")) {
+                let _ = self.abort_error.set(error);
+            }
+        }
+    }
 }
 
 impl Guard {
@@ -45,6 +86,14 @@ impl Guard {
         self.volume
     }
 
+    pub(crate) fn ensure_unmounted(&self) -> Result<()> {
+        ensure!(
+            !crate::mountinfo::active()?.contains_key(&self.volume),
+            "workspace is mounted"
+        );
+        Ok(())
+    }
+
     // A lazy unmount can hide a live worker from mountinfo. Keep a second
     // binding through the last request without blocking ordinary unmount.
     pub async fn claim_worker(&self) -> Result<UnixListener> {
@@ -66,10 +115,7 @@ impl Guard {
     /// Only retire a published binding by name, or an unpublished ID by explicit
     /// recovery. The name can be reused as soon as this transaction commits.
     pub async fn retire(&self, db: &mut Conn, expected: Option<&Workspace>) -> Result<()> {
-        ensure!(
-            !crate::mountinfo::active()?.contains_key(&self.volume),
-            "workspace is mounted"
-        );
+        self.ensure_unmounted()?;
         let _worker = self.claim_worker().await?;
         let id = self.volume.0.as_slice();
         let mut tx = db.start_transaction(TxOpts::default()).await?;
@@ -149,6 +195,19 @@ pub async fn candidates(db: &mut Conn) -> Result<Vec<(Volume, bool)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_abort_never_reopens_the_session_or_overwrites_the_cause() -> Result<()> {
+        let connection = MountConnection {
+            abort: OnceLock::from(File::open("/dev/null")?), // read-only
+            ..Default::default()
+        };
+        connection.disconnect(Errno::ETIMEDOUT);
+        connection.disconnect(Errno::EIO);
+        assert_eq!(connection.failure(), Some(Errno::ETIMEDOUT));
+        assert!(connection.abort_error().is_some());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn worker_handoff_requires_exclusive_ownership() -> Result<()> {

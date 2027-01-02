@@ -29,9 +29,6 @@ enum Command {
         /// Use OceanSeek Full Direct Load for a reusable baseline.
         #[arg(long)]
         direct: bool,
-        /// Store branches as logical layers in one physical database.
-        #[arg(long)]
-        layered: bool,
         workspace: Workspace,
     },
     /// Mount a workspace on Linux.
@@ -49,7 +46,7 @@ enum Command {
         #[arg(long)]
         read_only: bool,
     },
-    /// Branch a workspace using its import layout.
+    /// Create an independently writable snapshot of a workspace.
     Fork {
         source: Workspace,
         target: Workspace,
@@ -99,7 +96,6 @@ async fn run(command: Command) -> Result<()> {
             input,
             workspace,
             direct,
-            layered,
         } => {
             let (mut db, method) = if direct {
                 // LOCAL INFILE needs the TCP packet reader, unavailable on the Unix listener.
@@ -110,11 +106,7 @@ async fn run(command: Command) -> Result<()> {
             } else {
                 (connect().await?, Import::Batched)
             };
-            if layered {
-                workspace.import_layered(&mut db, &input, method).await?;
-            } else {
-                workspace.import(&mut db, &input, method).await?;
-            }
+            workspace.import(&mut db, &input, method).await?;
         }
         Command::Fork { source, target } => {
             let mut db = connect().await?;
@@ -208,7 +200,6 @@ mod tests {
                 Command::Import {
                     input: "./input".into(),
                     direct: false,
-                    layered: false,
                     workspace: main.clone(),
                 },
             ),
@@ -253,7 +244,14 @@ mod tests {
             let argv = std::iter::once("oceanfs").chain(args.split_whitespace());
             assert_eq!(Cli::try_parse_from(argv).unwrap().command, expected);
         }
-        for args in ["fork main", "drop", "list trial", "mount main"] {
+        for args in [
+            "fork main",
+            "drop",
+            "list trial",
+            "mount main",
+            "import --layered ./input main",
+            "fork --native main trial",
+        ] {
             assert!(
                 Cli::try_parse_from(std::iter::once("oceanfs").chain(args.split_whitespace()))
                     .is_err()

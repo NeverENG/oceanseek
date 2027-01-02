@@ -16,7 +16,7 @@ mod fs;
 #[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
-pub use session::VolumeSession;
+pub use session::{Baseline, Capacity, VolumeSession, WorkspaceRuntime};
 
 #[cfg(target_os = "linux")]
 pub mod lifecycle;

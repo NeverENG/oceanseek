@@ -4,13 +4,12 @@ mod change;
 use crate::{
     layer::View,
     object::{Attributes, Metadata},
-    volume::Volume,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use change::{Change, Name};
 use mysql_async::{Result, prelude::Queryable};
 
-const BATCH: usize = 512;
+pub(crate) const BATCH: usize = 512;
 
 // Stable values stored in entries.kind, independent of the host dirent ABI.
 pub(crate) const REGULAR: u8 = 1;
@@ -22,12 +21,7 @@ pub type Siblings = std::collections::BTreeMap<Vec<u8>, Metadata>;
 #[derive(Clone, Copy)]
 pub struct Namespace(View);
 
-impl Volume {
-    pub fn namespace(self) -> Namespace {
-        View::native(self).namespace()
-    }
-}
-
+#[cfg(target_os = "linux")]
 impl View {
     pub fn namespace(self) -> Namespace {
         Namespace(self)
@@ -35,24 +29,11 @@ impl View {
 }
 
 impl Namespace {
-    pub fn directory(self, parent: u64) -> Directory {
-        Directory {
-            view: self.0,
-            parent,
-            start: 0,
-            after: Vec::new(),
-            rows: Vec::new(),
-            eof: false,
-        }
-    }
-
-    // Inherited layers are immutable and never contain open-handle markers.
-    fn detached_scope(self) -> Option<String> {
-        match self.0.private() {
-            Some(layer) => Some(format!(" AND e.layer_id={layer} AND f.layer_id={layer}")),
-            None if self.0.layered => None,
-            None => Some(String::new()),
-        }
+    // Open-handle markers can only belong to a private layer.
+    #[cfg(target_os = "linux")]
+    fn detached_scope(self) -> String {
+        let layer = self.0.head();
+        format!(" AND e.layer_id={layer} AND f.layer_id={layer}")
     }
 
     // Delete the marker and the object in one statement. Never delete by
@@ -60,9 +41,7 @@ impl Namespace {
     #[cfg(target_os = "linux")]
     pub(crate) async fn release_detached(self, db: &mut impl Queryable, id: u64) -> Result<()> {
         let name = self.0.store.database();
-        let Some(scope) = self.detached_scope() else {
-            return Ok(());
-        };
+        let scope = self.detached_scope();
         db.exec_drop(
             format!(
                 "DELETE e,f FROM {name}.entries e JOIN {name}.files f ON f.id=e.file_id
@@ -73,21 +52,16 @@ impl Namespace {
         .await
     }
 
-    /// Only for an unpublished branch or an exclusively claimed mount.
+    /// Only for the private head of an exclusively claimed mount.
     /// A clean volume needs one empty primary-key range read and no DML.
+    #[cfg(target_os = "linux")]
     pub(crate) async fn reap_detached(self, db: &mut impl Queryable) -> anyhow::Result<()> {
         let name = self.0.store.database();
-        let Some(scope) = self.detached_scope() else {
-            return Ok(());
-        };
-        let prefix = self
-            .0
-            .private()
-            .map(|l| format!("layer_id={l} AND "))
-            .unwrap_or_default();
+        let scope = self.detached_scope();
+        let layer = self.0.head();
         const BATCH: usize = 64;
         let scan = format!(
-            "SELECT name FROM {name}.entries WHERE {prefix}parent_id=0 ORDER BY name LIMIT {BATCH}"
+            "SELECT name FROM {name}.entries WHERE layer_id={layer} AND parent_id=0 ORDER BY name LIMIT {BATCH}"
         );
         loop {
             let keys: Vec<Vec<u8>> = db.query(&scan).await?;
@@ -180,8 +154,8 @@ pub struct Entry {
     pub attributes: Option<Attributes>,
 }
 
+/// A directory cursor holds cookies and rows, never a binding across forks.
 pub struct Directory {
-    view: View,
     parent: u64,
     start: u64,
     after: Vec<u8>,
@@ -190,9 +164,19 @@ pub struct Directory {
 }
 
 impl Directory {
+    pub fn new(parent: u64) -> Directory {
+        Directory {
+            parent,
+            start: 0,
+            after: Vec::new(),
+            rows: Vec::new(),
+            eof: false,
+        }
+    }
+
     #[cfg(target_os = "linux")]
-    pub(crate) fn bind(&mut self, view: View) {
-        self.view = view;
+    pub(crate) fn parent(&self) -> u64 {
+        self.parent
     }
 
     fn index(&self, offset: u64) -> Option<usize> {
@@ -234,10 +218,11 @@ impl Directory {
     pub async fn page(
         &mut self,
         db: &mut impl Queryable,
+        namespace: Namespace,
         offset: u64,
         plus: bool,
     ) -> Result<&[Entry]> {
-        self.load(db, offset, plus, BATCH).await
+        self.load(db, namespace, offset, plus, BATCH).await
     }
 
     #[cfg(target_os = "linux")]
@@ -248,9 +233,12 @@ impl Directory {
     /// Seed the same cursor that a later opendir will consume. One extra
     /// row lets directories with up to 16 entries establish EOF immediately.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn preview(&mut self, db: &mut impl Queryable) -> Result<()> {
-        self.load(db, 0, true, 17).await?;
-        Ok(())
+    pub(crate) async fn preview(
+        &mut self,
+        db: &mut impl Queryable,
+        namespace: Namespace,
+    ) -> Result<&[Entry]> {
+        self.load(db, namespace, 0, true, 17).await
     }
 
     /// A full page says nothing about names beyond the last key.
@@ -263,6 +251,7 @@ impl Directory {
     async fn load(
         &mut self,
         db: &mut impl Queryable,
+        namespace: Namespace,
         offset: u64,
         plus: bool,
         limit: usize,
@@ -279,7 +268,7 @@ impl Directory {
                 let sql = format!(
                     "SELECT name FROM {} e WHERE parent_id=?
                     ORDER BY name LIMIT 1 OFFSET ?",
-                    self.view.entries()
+                    namespace.0.entries()
                 );
                 let Some(name) = db.exec_first(sql, (self.parent, offset - 1)).await? else {
                     return Ok(&[]);
@@ -287,7 +276,7 @@ impl Directory {
                 name
             }
         };
-        let sql = scan_sql(self.view, plus, limit);
+        let sql = scan_sql(namespace.0, plus, limit);
         let params = (self.parent, after.as_slice());
         let rows: Vec<Entry> = if plus {
             db.exec_map(
@@ -338,11 +327,12 @@ fn scan_sql(view: View, plus: bool, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::volume::Volume;
 
     #[test]
     fn only_plus_joins_and_neither_scan_transfers_lobs() {
         for plus in [true, false] {
-            let sql = scan_sql(View::native(Volume([0; 16])), plus, BATCH);
+            let sql = scan_sql(View::legacy(Volume([0; 16])), plus, BATCH);
             assert_eq!(sql.contains("JOIN"), plus);
             assert!(!sql.contains("content") && !sql.contains('*'));
             assert!(sql.contains("e.name > ?"));
@@ -352,7 +342,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn preview_covers_only_known_keys_until_eof() {
-        let mut dir = Volume([1; 16]).namespace().directory(1);
+        let mut dir = Directory::new(1);
         assert!(dir.is_fresh());
         assert!(dir.covering_prefix(b".a").is_none());
         dir.rows.push(Entry {
@@ -380,7 +370,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn invalidation_keeps_the_last_consumed_name_including_at_page_boundaries() {
-        let mut dir = Volume([1; 16]).namespace().directory(1);
+        let mut dir = Directory::new(1);
         dir.start = 512;
         dir.after = b"previous".to_vec();
         dir.eof = true;
@@ -406,7 +396,7 @@ mod tests {
 
     #[test]
     fn cookies_cover_replays_and_the_next_batch_boundary() {
-        let mut dir = Volume([1; 16]).namespace().directory(1);
+        let mut dir = Directory::new(1);
         dir.start = 512;
         dir.rows.push(Entry {
             name: vec![0xff],
@@ -424,4 +414,80 @@ mod tests {
         assert_eq!(dir.cached(513, true), Some([].as_slice()));
         assert_eq!(dir.index(u64::MAX), None);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires a disposable MySQL-mode tenant"]
+async fn directory_cursors_and_range_lookup() -> anyhow::Result<()> {
+    use crate::{Import, catalog::Workspace, lifecycle::Guard, volume::ROOT};
+    use std::{fs, os::unix::fs::symlink};
+    let url = std::env::var("OCEANFS_TEST_URL")?;
+    let mut db = mysql_async::Conn::new(mysql_async::Opts::from_url(&url)?).await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("empty"))?;
+    fs::write(root.join("binary"), [0, 255])?;
+    symlink("../absent", root.join("link"))?;
+    for i in 0..520 {
+        fs::write(root.join(format!("z{i:03}")), [])?;
+    }
+
+    let name: Workspace = format!("cursor-{}", rand::random::<u64>()).parse().unwrap();
+    let store = name.import(&mut db, &root, Import::Batched).await?;
+    let volume = crate::layer::lookup(&mut db, store).await?.unwrap();
+    // A missing name inside a prefetched range must not alias the next sibling.
+    assert!(
+        volume
+            .namespace()
+            .lookup(&mut db, ROOT, b"binars", true)
+            .await?
+            .is_none()
+    );
+    let (hit, siblings) = volume
+        .namespace()
+        .lookup(&mut db, ROOT, b"binary", true)
+        .await?
+        .unwrap();
+    assert_eq!(siblings.len(), 63);
+    assert_eq!(
+        volume.object(hit.id).read(&mut db, 1, 10).await?,
+        Some(vec![255])
+    );
+    assert_eq!(
+        volume.object(hit.id).read(&mut db, 2, 10).await?,
+        Some(vec![])
+    );
+    let mut dir = Directory::new(ROOT);
+    let first = &dir.page(&mut db, volume.namespace(), 0, false).await?[0];
+    assert_eq!(first.name, b"binary");
+    assert!(first.attributes.is_none());
+    let plus = dir.page(&mut db, volume.namespace(), 1, true).await?;
+    assert_eq!(plus[0].name, b"empty");
+    assert_eq!(
+        plus[0].attributes.as_ref().unwrap().mode & 0o170000,
+        0o040000
+    );
+    assert_eq!(plus[1].name, b"link");
+    for i in 0..520 {
+        let entry = &dir.page(&mut db, volume.namespace(), i + 3, true).await?[0];
+        assert_eq!(entry.name, format!("z{i:03}").as_bytes());
+        assert_eq!(entry.attributes.as_ref().unwrap().size, 0);
+    }
+    assert!(
+        dir.page(&mut db, volume.namespace(), 523, true)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        dir.page(&mut db, volume.namespace(), 13, false).await?[0].name,
+        b"z010"
+    );
+    assert_eq!(
+        dir.page(&mut db, volume.namespace(), 0, true).await?[0].name,
+        b"binary"
+    );
+
+    Guard::lock(store)?.reclaim(&mut db, Some(&name)).await?;
+    Ok(())
 }

@@ -9,10 +9,11 @@ import select
 import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 import subprocess
+import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 
@@ -55,6 +56,9 @@ class Relay(BaseRequestHandler):
 
     def handle(self):
         with socket.create_connection(self.server.upstream, timeout=15) as upstream:
+            for sock in (self.request, upstream):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
             def forward(src, dst, to_db):
                 try:
                     with src.makefile("rb") as stream:
@@ -77,6 +81,60 @@ class Relay(BaseRequestHandler):
             reader.start()
             forward(self.request, upstream, True)
             reader.join()
+
+
+class WorkspaceRelay(Relay):
+    """Target the binding lock's binary volume ID, even on a shared pool."""
+
+    target = False
+
+    def drop(self, to_db, payload):
+        relay = self.server
+        if to_db:
+            if payload[:1] == b"\x17" and relay.volume and relay.volume in payload:
+                if relay.fault == "statement":
+                    relay.volume = None
+                    relay.held.set()
+                    return True
+                self.target = True
+            self.commit = self.target and payload == b"\x03COMMIT"
+            if payload in (b"\x03COMMIT", b"\x03ROLLBACK"):
+                self.target = False
+            if not self.commit or relay.fault != "commit":
+                return False
+        elif self.target and relay.fault == "lease_ack" and payload[:1] == b"\0":
+            relay.volume = None
+            relay.held.set()
+            return True
+        elif not (self.commit and payload[:1] == b"\0" and relay.fault in ("ack", "late_ack")):
+            return False
+        relay.volume = None
+        relay.held.set()
+        relay.release.wait(5)
+        return True
+
+
+def workspace_faults():
+    # The Rust harness drives both mounts and performs real I/O on B
+    # between the held packet and release. No sleep to guess SQL progress.
+    url = urlsplit(os.environ["OCEANFS_TEST_URL"])
+    with ThreadingTCPServer(("127.0.0.1", 0), WorkspaceRelay) as relay:
+        relay.daemon_threads = True
+        relay.upstream = (url.hostname, url.port or 3306)
+        relay.volume = relay.fault = None
+        Thread(target=relay.serve_forever, daemon=True).start()
+        print(relay.server_address[1])
+        for command in sys.stdin:
+            command = command.strip()
+            if command == "wait":
+                assert relay.held.wait(5), "target packet never reached relay"
+            elif command == "release":
+                relay.release.set()
+            else:
+                relay.fault, volume = command.split()
+                relay.held, relay.release = Event(), Event()
+                relay.volume = bytes.fromhex(volume)
+            print("ok")
 
 
 def stalled_batch(relay, mount):
@@ -155,13 +213,19 @@ def fork_boundary(cli, relay, proxy, mount, name, fault):
         cli("unmount", mount)
 
 
-def check(binary, relay, source, mount, fault, layered):
+def check(binary, relay, source, mount, fault):
     url = os.environ["OCEANFS_TEST_URL"]
     parsed = urlsplit(url)
     relay.upstream = (parsed.hostname, parsed.port or 3306)
     host = f"127.0.0.1:{relay.server_address[1]}"
     user, sep, _ = parsed.netloc.rpartition("@")
-    proxy = parsed._replace(netloc=user + sep + host).geturl()
+    # mysql_async can switch a loopback connection to the local Unix socket
+    # after login. Keep all injected operations on the relay's TCP connection.
+    options = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    if "socket" in options:
+        raise ValueError("fault injection requires a TCP test URL")
+    options["prefer_socket"] = "false"
+    proxy = parsed._replace(netloc=user + sep + host, query=urlencode(options)).geturl()
     name = "fault-" + uuid4().hex
 
     def cli(*args, endpoint=url, check=True):
@@ -170,8 +234,7 @@ def check(binary, relay, source, mount, fault, layered):
                               stderr=None if check else subprocess.PIPE)
 
     renamed = mount / "renamed"
-    flags = ["--layered"] if layered else []
-    cli("import", *flags, source, name)
+    cli("import", source, name)
     if fault.startswith("fork_"):
         return fork_boundary(cli, relay, proxy, mount, name, fault.removeprefix("fork_"))
     if fault == "write":
@@ -232,9 +295,11 @@ def check(binary, relay, source, mount, fault, layered):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--workspace-relay"]:
+        workspace_faults()
+        sys.exit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--layered", action="store_true")
     args = parser.parse_args()
     with ThreadingTCPServer(("127.0.0.1", 0), Relay) as relay:
         relay.fault = None
@@ -245,9 +310,8 @@ if __name__ == "__main__":
             for i in range(4):
                 Path(source, str(i)).write_bytes(b"x" * 8192)
             mount = Path(tempfile.mkdtemp())
-            faults = ["write", "late_ack", "query", "commit", "ack", "rename"]
-            if args.layered:
-                faults.extend(["fork_commit", "fork_ack"])
+            faults = ["write", "late_ack", "query", "commit", "ack", "rename",
+                      "fork_commit", "fork_ack"]
             for fault in faults:
-                check(args.binary.resolve(), relay, source, mount, fault, args.layered)
+                check(args.binary.resolve(), relay, source, mount, fault)
             mount.rmdir()
